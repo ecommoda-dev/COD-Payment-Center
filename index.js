@@ -445,7 +445,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.29.0';
+const WORKER_VERSION = 'v3.29.1';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -945,6 +945,9 @@ async function listPendingPreReg(env) {
 //       أو — fallback للصفوف الأقدم من v3.1.0 بتاعة OSU، اللي كانت بتكتب
 //       extra.specifier بدل extra.targetLabel — REPLACE(specifier,'_S2','')
 //   • timestamp         — UTC ISO
+//   • 🆕 extra.flow = 'correction' (v4.10.0 في OSU) — صف تصحيح Delivered→Shipped: أي صف Delivered
+//     أقدم منه لنفس الأوردر **بيتستبعد** (NOT EXISTS تحت). تغيير اسم/قيمة المفتاح ده = أوردر اتصحّح
+//     لسه بيظهر في تسليمات اليوم والموظف ممكن يحصّله بالغلط.
 //
 // 🔴 الخطر المعروف والمقبول: الحقول دي **تفصيلة داخلية** في
 // order-status-updater-worker، مالهاش عقد ولا إصدار. لو اتغيّر اسم حقل فيها
@@ -991,6 +994,17 @@ async function fetchTodayDeliveredOrderIds(env, courier) {
          OR REPLACE(json_extract(extra, '$.specifier'), '_S2', '') = 'Delivered'
       )
       AND timestamp >= ? AND timestamp <= ?
+      -- 🆕 تصحيح Delivered بالغلط (Order-Status-Updater v4.10.0): لو فيه صف تصحيح أحدث لنفس
+      -- الأوردر، الأوردر **مش متسلّم** — يتشال من القايمة. تسليم جديد بعد التصحيح = صف Delivered
+      -- أحدث من صف التصحيح فبيرجع طبيعي.
+      AND NOT EXISTS (
+        SELECT 1 FROM logs c
+        WHERE c.tool = 'order_status'
+          AND c.order_id = logs.order_id
+          AND c.timestamp > logs.timestamp
+          AND json_extract(c.extra, '$.flow') = 'correction'
+          AND json_extract(c.extra, '$.result') IN ('success','warning')
+      )
   `;
 
   const rows = (await env.DB.prepare(sql).bind(courier, start, end).all()).results || [];
