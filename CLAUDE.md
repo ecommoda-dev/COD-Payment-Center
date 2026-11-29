@@ -4,7 +4,7 @@
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.25.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.29.1` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,12 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🔁 Worker v3.29.1 — «تسليمات اليوم» بتستبعد الأوردر المتصحّح (29-11-2026 · طلب أحمد)
+
+- `fetchTodayDeliveredOrderIds` بقى فيه `NOT EXISTS`: لو لنفس الأوردر صف `order_status` **أحدث** فيه `extra.flow='correction'` (تصحيح Delivered → Shipped من Order-Status-Updater v4.10.0) و`result ∈ success/warning` ← الأوردر مش بيتعرض. تسليم جديد بعد التصحيح (صف Delivered أحدث) بيرجّع طبيعي. اتجرّب على SQLite (٣ حالات).
+- 🔴 عقد عابر للأدوات جديد: المفتاح `extra.flow='correction'` — تغييره في OSU لازم ينزل هنا. `codPayment.min` ما اترفعش (مفيش اعتماد من الصفحة). **انشر الـ Worker ده قبل Order-Status-Updater 4.10.0.**
+- ⚠️ لسه مفتوح: إضافة أوردر متصحّح **بالرقم/السكان** يدويًا مابيتمنعش من هنا (حارس OSU بيمنع التصحيح لو اتحصّل، لكن العكس مش مغطّى).
 
 ## 🧮 Worker v3.29.0 — رسوم المرتجع المستحقة = الدورات بعد آخر تسجيل بس (25-11-2026 · قرار أحمد · #61997)
 
