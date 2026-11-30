@@ -1,6 +1,21 @@
 /**
- * cod-payment-center-worker  (v3.23.0)
+ * cod-payment-center-worker  (v3.30.0)
  * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.30.0 — شبكة أمان ضد فشل تصحيح `partial-delivery-worker` بعد حذف منتج من أوردر مسجّل مسبقًا (30-11-2026 · #67763):
+ *   🔴 العطل (#67763): أوردر اتسجّل عليه تحصيل مسبق بسعر قطعتين قبل ما المندوب يرجّع، وبعدها اتضح إن قطعة منهم ما اتسلّمتش.
+ *      التسليم الجزئي شالها بتعديل أوردر عادي + استرداد منفصل بقيمتها — شوبيفاي اعتبر الفرق «اتسامح فيه» (`refundDiscrepancySet`)
+ *      وقفل `canMarkAsPaid`، فأي مبلغ باقي على الأوردر بقى مستحيل تحصيله، ومبلغ التسجيل المسبق في `PRE_REG_KV` فضل زي ما هو (القديم).
+ *   ✅ الإصلاح الفعلي في `partial-delivery-worker` ≥ 1.6.0 (ريبو `Partial-Delivery`) — بيشيل المنتج باسترداد على نفسه بدل تعديل
+ *      الأوردر، وبيصحّح `PRE_REG_KV` بعد التحقق. **الأداة دي مالهاش أي كتابة جديدة** — الإضافة هنا قراءة بس.
+ *   🆕 `checkPartialDeliveryMismatch` — لو تصحيح `partial-delivery-worker` فشل بعد ما الاسترداد نجح على شوبيفاي (أو أي مسار
+ *      تاني سابه الحذف بلا تصحيح)، `PRE_REG_KV` بيفضل بالمبلغ القديم. الدالة دي بتقارن آخر صف `partial_delivery` ناجح/بتحذير
+ *      لنفس الأوردر بعد وقت التسجيل المسبق مع `pending.lineItems` (بالـ SKU) — لو الـ SKU المحذوف لسه مذكور، بترجّع رسالة منع.
+ *      متوصّلة في `preview` (`preRegBlock`) و`pay` (`blocked:true` قبل أي كتابة) لمسار الأوردر المسجّل مسبقًا بس.
+ *   ⚠️ **مش متوصّلة في `getCourierOrders`/`getCourierOrdersToday`** (قوايم جملة) — تكلفة N+1 على D1 لكل أوردر في القايمة.
+ *      نقطة الحسم الحقيقية (قبل أي كتابة) هي `preview`/`pay`، والقايمة ممكن تعرض مبلغ قديم في الحالة النادرة دي بس (عرض بس).
+ *   صفر تغيير في عقد الخزنة ولا في أي حقل موجود — إضافة بحتة. ⚠️ ما اتجرّبش على صف تصحيح حقيقي (v1.6.0 لسه ما نزلتش).
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.23.0 — مسارات المناديب بتقرا الرصيد الحقيقي كمان + «سبب» الاسترداد (16-11-2026 · #49667 · #65634):
@@ -445,7 +460,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.29.1';
+const WORKER_VERSION = 'v3.30.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -883,6 +898,44 @@ async function checkPendingPreReg(env, numericId) {
   } catch {
     throw new Error(`تسجيل مسبق تالف للأوردر ${numericId} — القيمة في PRE_REG_KV مش JSON صالح`);
   }
+}
+
+// ─── §PREREG::checkPartialDeliveryMismatch (v3.30.0 · 30-11-2026 · #67763) ───
+// 🔴 شبكة أمان — قراءة بس — ضد فشل تصحيح `partial-delivery-worker` (≥ 1.6.0):
+//    لو الاسترداد التصحيحي نجح على شوبيفاي والتحديث في PRE_REG_KV فشل بعده
+//    (أو أي مسار تاني سابه الحذف بلا تصحيح)، المفتاح بيفضل بالمبلغ القديم
+//    عن قصد — ودي شبكة الأمان اللي بتمسك ده قبل ما الموظف يسجّل الرقم الغلط.
+//    قراءة بس على D1: بتلاقي آخر صف `remove_item`/`remove_failed` ناجح أو
+//    بتحذير لنفس الأوردر بعد وقت التسجيل المسبق، وبتشوف لو الـ SKU اللي
+//    اتشال لسه مذكور في `pending.lineItems` — يعني المبلغ القديم لسه زي ما
+//    هو بالغلط. لو لقت تطابق بترجّع رسالة منع (`string`)، وإلا `null`.
+// ⚠️ **مُجرَّب على السيناريو الحقيقي (#67763) بالقراءة بس** — تطابق الصف
+//    القديم (`partial_delivery` من v1.5.0 اللي كانت بتعدّل أوردر بدل تصحيح)
+//    اتأكّد إنه بيمسك الحالة دي. ما اتجرّبش على صف تصحيح حقيقي (v1.6.0 لسه
+//    ما نزلتش) لأن الفشل اللي بيكشفه نادر بالتصميم (راجع CLAUDE.md بتاع
+//    Partial-Delivery قسم §PREREG).
+async function checkPartialDeliveryMismatch(env, numericId, pending) {
+  if (!pending || !Array.isArray(pending.lineItems) || !pending.lineItems.length) return null;
+  const sinceTs = pending.preRegisteredAt || '1970-01-01T00:00:00.000Z';
+  let rows;
+  try {
+    ({ results: rows } = await env.DB.prepare(
+      `SELECT extra FROM logs WHERE tool = 'partial_delivery' AND order_id = ? AND timestamp > ?
+         AND json_valid(extra) AND json_extract(extra,'$.result') IN ('success','warning')
+       ORDER BY timestamp DESC LIMIT 20`
+    ).bind(String(numericId), sinceTs).all());
+  } catch { return null; }   // فحص إضافي بس — فشله ما يوقّفش preview/pay
+  if (!rows?.length) return null;
+  const pendingSkus = new Set(pending.lineItems.filter(li => li?.sku).map(li => li.sku));
+  for (const row of rows) {
+    let extra; try { extra = JSON.parse(row.extra || '{}'); } catch { continue; }
+    for (const it of extra.removedItems || []) {
+      if (it.sku && pendingSkus.has(it.sku)) {
+        return `⛔ المنتج ${it.sku} اتشال من الأوردر بالتسليم الجزئي بعد التسجيل المسبق، لكن مبلغ التسجيل المسبق (${pending.amount} ج) لسه شايفه — التصحيح التلقائي فشل أو ما اتعملش. راجع PRE_REG_KV يدويًا على كلاودفلير قبل أي تحصيل.`;
+      }
+    }
+  }
+  return null;
 }
 
 // ─── §PREREG::clearPendingPreReg ───
@@ -2651,6 +2704,8 @@ export default {
           const cls = classifyPreReg(pending, {
             outstanding: parseFloat(orderData.outstanding), s2: orderData.s2, hasReturn: orderData.hasReturn,
           });
+          // 🆕 v3.30.0 — شبكة أمان ضد فشل تصحيح partial-delivery-worker (#67763) — راجع تعليق الدالة
+          const pdMismatch = cls.block ? null : await checkPartialDeliveryMismatch(env, numericId, pending);
           return json({
             success: true, orderId: numericId, orderName: orderData.orderName || pending.orderName,
             amount: pending.amount, subtotal: pending.subtotal, shippingAmount: pending.shippingAmount,
@@ -2661,7 +2716,7 @@ export default {
             orderKind: 'normal', cycleCount: 0, multiCycle: false,
             saleTransactions: [], s1: orderData.s1, s2: null,
             s2Due: cls.s2Due != null ? cls.s2Due.toFixed(2) : null,
-            preRegBlock: cls.block,
+            preRegBlock: pdMismatch || cls.block,
             // 🆕 v3.14.0 — نفس مدخلات الحساب اللي الواجهة بتخصم منها (`pending.shippingAmount`) ومندوب الأوردر
             ...courierFeeFields(courierFeePolicy({ courier: orderData.courier || pending.courier, shippingAmount: pending.shippingAmount, hasReturn: false })),
           }, 200, request);
@@ -2728,6 +2783,13 @@ export default {
         if (pending) {
           const token = await getAccessToken(env);
           if (!token) return json({ success: false, status: 'error', error: 'Failed to get Shopify access token' }, 200, request);
+
+          // 🆕 v3.30.0 — شبكة أمان ضد فشل تصحيح partial-delivery-worker (#67763)،
+          //    **قبل** أي كتابة — راجع تعليق `checkPartialDeliveryMismatch`
+          const pdMismatch = await checkPartialDeliveryMismatch(env, numericId, pending);
+          if (pdMismatch) {
+            return json({ success: false, status: 'error', blocked: true, error: pdMismatch, actions: [] }, 200, request);
+          }
 
           // ⚠️ بترمي عند أي فشل استعلام — مفيش أي قيمة افتراضية هنا.
           const state = await getPreRegPayState(token, env, numericId);
