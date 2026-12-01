@@ -1,8 +1,18 @@
 /**
- * cod-payment-center-worker  (v3.30.0)
+ * cod-payment-center-worker  (v3.31.0)
  * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
  *
  * ─────────────────────────────────────────────────────────────────────────
+ * v3.31.0 — أرضية تاريخ 01-10-2026 على بحث شوبيفاي + `getReadyForCollection` (تاب «جاهز للتحصيل» · 01-12-2026 · طلب أحمد):
+ *   🔴 `getCourierOrders` (بحث المندوب من شوبيفاي مباشرة) كان بيبدأ من `created_at >= 2026-04-01`؛ بقى **`COLLECT_MIN_CREATED`** = 01-10-2026 بتوقيت القاهرة
+ *      (`2026-09-30T21:00:00Z` — أكتوبر لسه UTC+3 فالقيمة الثابتة صح). أي أوردر أقدم **مابيتجابش خالص**. مصدر واحد للـ action الجديد كمان.
+ *   🆕 `getReadyForCollection` (قراءة بس · POST + `action` في الجسم · بلا باراميترات): كل أوردرات **كل المناديب** (ماعدا Bosta — مسارها Cash Cycles) الجاهزة
+ *      للتحصيل من 01-10-2026. الاستعلام على شوبيفاي: `financial_status:pending|partially_paid` + S1 Delivered/Returned + مندوب من قيم الـ choices (من غير Bosta)
+ *      — وبعدها الأوردرات المسجّلة مسبقًا (`PRE_REG_KV`) بـ`nodes(ids:)` لأنها مدفوعة على شوبيفاي ومش هتظهر في الفلتر المالي. نفس شكل رد `getCourierOrders` بالظبط.
+ *      نفس شروط القبول: `canMarkAsPaid` أو مسجّل مسبقًا، و S2 فاضي أو Returned. ⛔ مفيش «مستحق استرداد» في القايمة دي (كان هيحتاج مسح كل الأوردرات المدفوعة — تكلفة).
+ *      سقف 30 صفحة × 50 — الوصول للسقف = `truncated:true`. الشكل المشترك اتنقل لـ`shapeCourierOrder` (بيستخدمه `getCourierOrders` كمان).
+ *   ⚠️ ما اتجرّبش على شوبيفاي حقيقية — تكلفة الاستعلام (مندوبين كتير في فلتر واحد) مش مقيسة. `codPayment.min` = 3.31.0 — انشر الـ Worker قبل الصفحة.
+ *
  * v3.30.0 — شبكة أمان ضد فشل تصحيح `partial-delivery-worker` بعد حذف منتج من أوردر مسجّل مسبقًا (30-11-2026 · #67763):
  *   🔴 العطل (#67763): أوردر اتسجّل عليه تحصيل مسبق بسعر قطعتين قبل ما المندوب يرجّع، وبعدها اتضح إن قطعة منهم ما اتسلّمتش.
  *      التسليم الجزئي شالها بتعديل أوردر عادي + استرداد منفصل بقيمتها — شوبيفاي اعتبر الفرق «اتسامح فيه» (`refundDiscrepancySet`)
@@ -460,7 +470,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.30.0';
+const WORKER_VERSION = 'v3.31.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1870,6 +1880,70 @@ const isPartialRefundNote = note => String(note || '').startsWith(BOSTA_PARTIAL_
 // `totalOutstandingSet` بيتصفّر بعد أي استرداد جزئي (REFUND_DISCREPANCY) فأوردر زي #65634 (له 147) كان بيطلع «مدفوع بالكامل». الرصيد الحقيقي = إجمالي − netPayment.
 // بيرمي لو أي حقل ناقص — مفيش صفر ضمني على مسار مالي (نفس قاعدة getOrderOutstanding من v3.5.0). النتيجة بالجنيه (رقم) وبتتقرّب لقرشين.
 const COURIER_BALANCE_FIELDS = `currentTotalPriceSet { shopMoney { amount } } netPaymentSet { shopMoney { amount } }`;
+
+// 🆕 v3.31.0 — أرضية تاريخ التحصيل من شوبيفاي: 01-10-2026 بتوقيت القاهرة (أكتوبر UTC+3 ← 2026-09-30T21:00:00Z).
+// ⛔ ماتتغيّرش من غير قرار أحمد — أي أوردر أقدم مابيتجابش.
+const COLLECT_MIN_CREATED = '2026-09-30T21:00:00Z';
+const READY_COLLECT_MAX_PAGES = 30;
+
+// 🆕 v3.31.0 — شكل صف أوردر المندوب (نفس شكل getCourierOrders القديم بالحرف) — مصدر واحد.
+// بيرجّع null لو الأوردر مش قابل للتحصيل (S2 مش Returned، أو مش قابل للدفع ومش مسجّل مسبقًا ومش استرداد).
+function shapeCourierOrder(node, pendingMap, label, fallbackCourier) {
+  const nId         = node.id.replace('gid://shopify/Order/', '');
+  const outstanding = courierBalance(node, label);
+  const subtotal    = parseFloat(node.subtotalPriceSet?.shopMoney?.amount || '0');
+  const shipping    = parseFloat(node.shippingLine?.originalPriceSet?.shopMoney?.amount || '0');
+  const addr        = node.shippingAddress;
+  const customerName = addr?.firstName ? `${addr.firstName} ${addr.lastName || ''}`.trim() : '—';
+  const s1 = node.s1Meta?.value || null;
+  const s2 = node.s2Meta?.value || null;
+
+  const lineItems = (node.lineItems?.nodes || [])
+    .filter(li => li.sku && li.currentQuantity > 0)
+    .map(li => ({
+      sku: li.sku, quantity: li.currentQuantity, name: li.name,
+      unitPrice:  parseFloat(li.discountedUnitPriceSet?.shopMoney?.amount || '0').toFixed(2),
+      totalPrice: parseFloat(li.discountedTotalSet?.shopMoney?.amount     || '0').toFixed(2),
+    }));
+
+  const pending = pendingMap[nId];
+  let preRegistered = false, amountToCollect = outstanding, displaySubtotal = subtotal, displayShipping = shipping, displayItems = lineItems;
+  if (pending) {
+    preRegistered   = true;
+    amountToCollect = parseFloat(pending.amount);
+    displaySubtotal = parseFloat(pending.subtotal);
+    displayShipping = parseFloat(pending.shippingAmount);
+    displayItems    = pending.lineItems || lineItems;
+  }
+
+  if (!node.canMarkAsPaid && !preRegistered && !(outstanding < 0)) return null;
+  if (s2 && s2 !== 'Returned') return null;
+
+  return {
+    id: nId, orderId: nId, orderName: node.name,
+    amount: amountToCollect.toFixed(2), subtotal: displaySubtotal.toFixed(2), shippingAmount: displayShipping.toFixed(2),
+    customerName, courier: node.courierMeta?.value || fallbackCourier, createdAt: node.createdAt,
+    lineItems: displayItems, preRegistered, s1, s2,
+  };
+}
+
+// حقول الأوردر المشتركة بين استعلامات المناديب
+const COURIER_ORDER_NODE_FIELDS = `
+  id name canMarkAsPaid displayFinancialStatus createdAt
+  ${COURIER_BALANCE_FIELDS}
+  subtotalPriceSet    { shopMoney { amount } }
+  shippingLine { originalPriceSet { shopMoney { amount } } }
+  shippingAddress { firstName lastName }
+  courierMeta: metafield(namespace: "custom", key: "courier")       { value }
+  s1Meta:      metafield(namespace: "custom", key: "manual_status") { value }
+  s2Meta:      metafield(namespace: "custom", key: "status_2_r_e")  { value }
+  lineItems(first: 50) {
+    nodes {
+      sku currentQuantity name
+      discountedUnitPriceSet { shopMoney { amount } }
+      discountedTotalSet     { shopMoney { amount } }
+    }
+  }`;
 function courierBalance(node, label) {
   const b = bostaBalance(node).balanceP;
   if (b === null) throw new Error(`${label}: شوبيفاي ما رجّعتش إجمالي الأوردر أو المدفوع (مش قادرين نحسب المستحق) — الأمر اتوقف`);
@@ -2998,7 +3072,7 @@ export default {
         // نداء واحد بس يجيب كل الـ pending pre-registrations — بدل ما نسأل PRE_REG لكل أوردر لوحده
         const pendingMap = await listPendingPreReg(env);
 
-        const queryStr = `metafields.custom.courier:"${courier}" AND (metafields.custom.manual_status:Delivered OR metafields.custom.manual_status:Returned) AND created_at:>=2026-04-01`;
+        const queryStr = `metafields.custom.courier:"${courier}" AND (metafields.custom.manual_status:Delivered OR metafields.custom.manual_status:Returned) AND created_at:>='${COLLECT_MIN_CREATED}'`;
 
         let fetchedOrders = [];
         let cursor = null;
@@ -3040,51 +3114,8 @@ export default {
           if (!ordersData) throw new Error('getCourierOrders: شوبيفاي ما رجّعتش أوردرات — الاستعلام فشل');
 
           for (const edge of ordersData.edges) {
-            const node        = edge.node;
-            const nId          = node.id.replace('gid://shopify/Order/', '');
-            const outstanding = courierBalance(node, 'getCourierOrders');   // 🆕 v3.23.0
-            const subtotal    = parseFloat(node.subtotalPriceSet?.shopMoney?.amount    || '0');
-            const shipping    = parseFloat(node.shippingLine?.originalPriceSet?.shopMoney?.amount || '0');
-            const addr        = node.shippingAddress;
-            const customerName = addr?.firstName ? `${addr.firstName} ${addr.lastName || ''}`.trim() : '—';
-            const s1          = node.s1Meta?.value || null;
-            const s2          = node.s2Meta?.value || null;
-
-            const lineItems = (node.lineItems?.nodes || [])
-              .filter(li => li.sku && li.currentQuantity > 0)
-              .map(li => ({
-                sku:        li.sku,
-                quantity:   li.currentQuantity,
-                name:       li.name,
-                unitPrice:  parseFloat(li.discountedUnitPriceSet?.shopMoney?.amount || '0').toFixed(2),
-                totalPrice: parseFloat(li.discountedTotalSet?.shopMoney?.amount     || '0').toFixed(2),
-              }));
-
-            const pending = pendingMap[nId];
-            let preRegistered   = false;
-            let amountToCollect = outstanding;
-            let displaySubtotal = subtotal;
-            let displayShipping = shipping;
-            let displayItems    = lineItems;
-
-            if (pending) {
-              preRegistered    = true;
-              amountToCollect  = parseFloat(pending.amount);
-              displaySubtotal  = parseFloat(pending.subtotal);
-              displayShipping  = parseFloat(pending.shippingAmount);
-              displayItems     = pending.lineItems || lineItems;
-            }
-
-            const isRefundCandidate = outstanding < 0;
-            if (!node.canMarkAsPaid && !preRegistered && !isRefundCandidate) continue;
-            if (s2 && s2 !== 'Returned') continue;
-
-            fetchedOrders.push({
-              id: nId, orderId: nId, orderName: node.name,
-              amount: amountToCollect.toFixed(2), subtotal: displaySubtotal.toFixed(2), shippingAmount: displayShipping.toFixed(2),
-              customerName, courier: node.courierMeta?.value || courier, createdAt: node.createdAt,
-              lineItems: displayItems, preRegistered, s1, s2,
-            });
+            const row = shapeCourierOrder(edge.node, pendingMap, 'getCourierOrders', courier);
+            if (row) fetchedOrders.push(row);
           }
 
           hasNextPage = ordersData.pageInfo.hasNextPage;
@@ -3100,6 +3131,79 @@ export default {
         }
 
         return json({ success: true, orders: fetchedOrders, count: fetchedOrders.length }, 200, request);
+      }
+
+      // ── ACTION: getReadyForCollection (v3.31.0) — كل الأوردرات الجاهزة للتحصيل لكل المناديب ──
+      // قراءة بس. نفس شكل رد getCourierOrders + `readyAt` + `byCourier`. بدون باراميترات.
+      // ⛔ Bosta مستبعد (مساره Cash Cycles) · ⛔ مفيش «مستحق استرداد» (راجع رأس الملف v3.31.0).
+      if (action === 'getReadyForCollection') {
+        const token = await getAccessToken(env);
+        if (!token) return json({ success: false, error: 'Failed to get Shopify access token' }, 200, request);
+
+        // ① قيم المناديب من تعريف الـ metafield (من غير Bosta) — بتبني فلتر المندوب في الاستعلام
+        const defData = await shopifyGQL(env, token, `query { metafieldDefinitions(first: 50, ownerType: ORDER) { nodes { namespace key validations { name value } } } }`, {}, 'readyCollectCouriers');
+        const courierDef = (defData?.data?.metafieldDefinitions?.nodes || []).find(d => d.namespace === 'custom' && d.key === 'courier');
+        let couriers = [];
+        const choicesVal = courierDef?.validations?.find(v => v.name === 'choices');
+        if (choicesVal?.value) { try { couriers = JSON.parse(choicesVal.value); } catch {} }
+        couriers = couriers.filter(c => c && c !== 'Bosta');
+        if (!couriers.length) return json({ success: false, error: 'مفيش مناديب معرّفين في custom.courier (من غير Bosta)' }, 200, request);
+        const allowed = new Set(couriers);
+
+        const pendingMap = await listPendingPreReg(env);
+        const orders = [], seen = new Set();
+        const accept = (node) => {
+          if (!node?.id || seen.has(node.id)) return;
+          const c = node.courierMeta?.value;
+          if (!c || !allowed.has(c)) return;                                   // بلا مندوب / Bosta / اسم مش معروف
+          if (Date.parse(node.createdAt) < Date.parse(COLLECT_MIN_CREATED)) return;
+          const s1 = node.s1Meta?.value;
+          if (s1 !== 'Delivered' && s1 !== 'Returned') return;
+          const row = shapeCourierOrder(node, pendingMap, 'getReadyForCollection', c);
+          if (row) { seen.add(node.id); orders.push(row); }
+        };
+
+        // ② الأوردرات القابلة للدفع على شوبيفاي (pending / partially_paid)
+        const courierQ = couriers.map(c => `metafields.custom.courier:"${c.replace(/"/g, '')}"`).join(' OR ');
+        const queryStr = `(financial_status:pending OR financial_status:partially_paid) AND (metafields.custom.manual_status:Delivered OR metafields.custom.manual_status:Returned) AND (${courierQ}) AND created_at:>='${COLLECT_MIN_CREATED}'`;
+        const listQuery = `
+          query readyForCollection($query: String!, $after: String) {
+            orders(first: 50, query: $query, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              edges { node { ${COURIER_ORDER_NODE_FIELDS} } }
+            }
+          }`;
+        let cursor = null, hasNextPage = true, pages = 0;
+        while (hasNextPage && pages++ < READY_COLLECT_MAX_PAGES) {
+          const data = await shopifyGQL(env, token, listQuery, { query: queryStr, after: cursor }, 'getReadyForCollection');
+          const od = data?.data?.orders;
+          if (!od) throw new Error('getReadyForCollection: شوبيفاي ما رجّعتش أوردرات — الاستعلام فشل');
+          for (const edge of od.edges) accept(edge.node);
+          hasNextPage = od.pageInfo.hasNextPage; cursor = od.pageInfo.endCursor;
+        }
+
+        // ③ المسجّلة مسبقًا (مدفوعة على شوبيفاي فمش هتظهر فوق) — بالـ ID
+        const preIds = Object.keys(pendingMap).map(id => `gid://shopify/Order/${id}`).filter(g => !seen.has(g));
+        const byIdQuery = `query readyPre($ids: [ID!]!) { nodes(ids: $ids) { ... on Order { ${COURIER_ORDER_NODE_FIELDS} } } }`;
+        for (let i = 0; i < preIds.length; i += 50) {
+          const data = await shopifyGQL(env, token, byIdQuery, { ids: preIds.slice(i, i + 50) }, 'getReadyForCollection.pre');
+          for (const node of (data?.data?.nodes || [])) accept(node);
+        }
+
+        orders.sort((a, b) => a.courier.localeCompare(b.courier) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+        const byCourier = {};
+        for (const o of orders) {
+          const b = byCourier[o.courier] || (byCourier[o.courier] = { count: 0, total: 0 });
+          b.count++; b.total += parseFloat(o.amount) || 0;
+        }
+        for (const k of Object.keys(byCourier)) byCourier[k].total = Number(byCourier[k].total.toFixed(2));
+
+        const out = { success: true, orders, count: orders.length, byCourier, readyAt: new Date().toISOString(), minCreatedAt: COLLECT_MIN_CREATED };
+        if (hasNextPage) {
+          out.truncated = true;
+          out.warning = `النتيجة اتقصّت عند ${orders.length} أوردر (سقف ${READY_COLLECT_MAX_PAGES} صفحة) — فيه أوردرات تانية جاهزة مش معروضة.`;
+        }
+        return json(out, 200, request);
       }
 
       // ── ACTION: getCourierOrdersToday — تسليمات اليوم من سجل D1 ──
