@@ -1,7 +1,19 @@
 /**
- * cod-payment-center-worker  (v3.31.0)
+ * cod-payment-center-worker  (v3.32.0)
  * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
  *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.32.0 — الشحن الإضافي: جلسة لوحدها + حارس «المبلغ > 0» (01-12-2026 · طلب أحمد):
+ *   🆕 `extraShipping` (POST + `action` · `orderId` مطلوب · **D1 بس — صفر كتابة على شوبيفاي**): جلسة شحن إضافي من غير أي أوردر تحصيل/استرداد.
+ *      الخزنة بتبني الجلسات من صفوف `payment`/`refund` بس، فالجلسة دي كانت مستحيلة (الشحن الإضافي بيتنسخ جوّه `extra` على صفوف الأوردرات).
+ *      الحل (اختيار أحمد ②): **صف علامة لكل أوردر شحن إضافي** — `type='payment'` · `value_after=0` · `courierCollect=0` · `extra.noCollection=true` ·
+ *      `extra.extraShippingOnly=true` · نسخة الجلسة (`extraShipping[]` + `extraShippingTotal` + `batchExpected`) على كل صف. الخزنة (Treasury-Ledger) **ما اتغيّرتش**:
+ *      `buildSession` بيقبل `courierCollect=0` (اختبار #4 عندهم)، والمتوقع = 0 − مجموع الشحن الإضافي، و`batchExpected.orders` = عدد الأوردرات الإضافية.
+ *      الـ Worker بيعيد كل التحققات **قبل أي كتابة**: المبلغ > 0 · الأوردر في قايمة `sessionMeta.extraShipping` بنفس المبلغ · `batchExpected` متسق (orders = عدد البنود ·
+ *      collect = 0 · net = −الإجمالي) · الأوردر موجود على شوبيفاي وله مندوب · **مندوب الأوردر = مندوب الجلسة** (قرار أحمد: توحيد المندوب) · إعادة الإرسال آمنة (نفس `batchId` + الأوردر = `already:true`).
+ *   🔴 **حارس `extraShippingGuard` على `pay` و`refund`:** أي بند شحن إضافي مبلغه ≤ 0 أو إجماليه مش مطابق لمجموع البنود أو بنفس أوردر الصف نفسه = `blocked:true` بلا أي كتابة.
+ *      السبب: الخزنة بتحجب الجلسة كلها (`buildSession`: «بند شحن إضافي ناقص أو مبلغه مش صالح») — صفحة قديمة كانت بتسجّل مبلغ فاضي والخزنة بتحجب بعدها بلا ما حد ياخد باله.
+ *   🔴 `codPayment.min = 3.32.0` — انشر الـ Worker قبل الصفحة. فحص: `extra-shipping-check.mjs`. ⚠️ ما اتجرّبش على شوبيفاي/D1/الخزنة حقيقيين.
  * ─────────────────────────────────────────────────────────────────────────
  * v3.31.0 — أرضية تاريخ 01-10-2026 على بحث شوبيفاي + `getReadyForCollection` (تاب «جاهز للتحصيل» · 01-12-2026 · طلب أحمد):
  *   🔴 `getCourierOrders` (بحث المندوب من شوبيفاي مباشرة) كان بيبدأ من `created_at >= 2026-04-01`؛ بقى **`COLLECT_MIN_CREATED`** = 01-10-2026 بتوقيت القاهرة
@@ -470,7 +482,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.31.0';
+const WORKER_VERSION = 'v3.32.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1142,6 +1154,34 @@ function buildPayExtra({ batchId, sessionMeta, orderMeta, courier, isRefund, ref
     orderKind:          ORDER_KINDS.has(om.orderKind) ? om.orderKind : null,
     multiCycle:         om.multiCycle === true,
   };
+}
+
+// ─── §PAY::extraShippingGuard (v3.32.0) ───
+// 🔴 الخزنة (Treasury-Ledger.buildSession) بتحجب الجلسة كلها لو أي بند شحن إضافي مبلغه ≤ 0 أو ناقص، ولو `extraShippingTotal` ≠ مجموع البنود،
+//    ولو نفس الأوردر مكرر. الواجهة بتمنع ده، بس صفحة قديمة كانت بتعدّي — فالحارس هنا **قبل أي كتابة** (شوبيفاي · KV · D1).
+//    `selfOrderId`: أوردر الصف نفسه — مينفعش يبقى هو كمان بند شحن إضافي في نفس الجلسة (قاعدة عقد الخزنة). null = مفيش فحص (action `extraShipping`).
+function extraShippingGuard(sm, selfOrderId = null) {
+  const xs = sm && sm.extraShipping;
+  if (xs === null || xs === undefined) return null;
+  if (!Array.isArray(xs)) return '⛔ قايمة الشحن الإضافي مش بالشكل المتوقع — العملية اتوقفت من غير أي كتابة.';
+  let sum = 0;
+  const seen = new Set();
+  for (const x of xs) {
+    const oid = x && x.orderId !== undefined && x.orderId !== null ? String(x.orderId) : '';
+    const nm  = (x && x.orderName) || oid || '؟';
+    const amt = parseFloat(x && x.amount);
+    if (!oid) return `⛔ بند شحن إضافي بلا رقم أوردر (${nm}) — العملية اتوقفت من غير أي كتابة.`;
+    if (!(amt > 0)) return `⛔ مبلغ الشحن الإضافي للأوردر ${nm} لازم يكون أكبر من 0 — الخزنة بتحجب الجلسة لو المبلغ صفر أو فاضي. العملية اتوقفت من غير أي كتابة.`;
+    if (seen.has(oid)) return `⛔ شحن إضافي مكرر لنفس الأوردر ${nm} — العملية اتوقفت من غير أي كتابة.`;
+    seen.add(oid);
+    if (selfOrderId !== null && oid === String(selfOrderId)) return `⛔ الأوردر ${nm} هو نفسه أوردر شحن إضافي في الجلسة دي — مينفعش يتحصّل ويتحسب شحن إضافي مع بعض. العملية اتوقفت من غير أي كتابة.`;
+    sum += amt;
+  }
+  const total = parseFloat(sm.extraShippingTotal);
+  if (xs.length && Number.isFinite(total) && Math.abs(total - sum) > 0.005) {
+    return `⛔ إجمالي الشحن الإضافي (${total.toFixed(2)}) مختلف عن مجموع البنود (${sum.toFixed(2)}) — العملية اتوقفت من غير أي كتابة.`;
+  }
+  return null;
 }
 
 // ─── §PAY::normalizePaymentSplit (v3.9.0) ───
@@ -2745,7 +2785,7 @@ export default {
       // ─── §PAYMENT (الأكشنز الأصلية للأداة) ─────────────────────────
       const orderId  = bodyData.orderId;
       const numericId = orderId ? orderId.toString().trim() : null;
-      const paymentActionsNeedOrderId = ['preview', 'pay', 'refund'];
+      const paymentActionsNeedOrderId = ['preview', 'pay', 'refund', 'extraShipping'];
       if (paymentActionsNeedOrderId.includes(action) && !numericId) {
         return json({ error: 'orderId is required' }, 400, request);
       }
@@ -2852,6 +2892,10 @@ export default {
 
         const parsedAmount = parseFloat(amount);
         if (isNaN(parsedAmount) || parsedAmount <= 0) return json({ error: 'Invalid amount' }, 400, request);
+
+        // 🆕 v3.32.0 — حارس الشحن الإضافي (مبلغ > 0 · مجموع · بلا تكرار) **قبل أي كتابة**
+        const xsErrPay = extraShippingGuard(sessionMeta, numericId);
+        if (xsErrPay) return json({ success: false, status: 'error', blocked: true, error: xsErrPay, actions: [] }, 200, request);
 
         const pending = await checkPendingPreReg(env, numericId);
         if (pending) {
@@ -2963,6 +3007,10 @@ export default {
       if (action === 'refund') {
         const { refundAmount, saleTransactions, currency, employee, orderName, batchId, sessionMeta, orderMeta, feeOnly } = bodyData;
 
+        // 🆕 v3.32.0 — حارس الشحن الإضافي (نفس `pay`) — قبل أي كتابة، حتى على مسار «أجر مشوار فقط»
+        const xsErrRef = extraShippingGuard(sessionMeta, numericId);
+        if (xsErrRef) return json({ success: false, status: 'error', blocked: true, error: xsErrRef, actions: [] }, 200, request);
+
         // 🆕 v3.28.0 — «أجر مشوار فقط»: استبدال بنفس السعر (رصيد صفر · رسوم مرتجع صفر) والمندوب راح المشوار — صف D1 بس بـ`courierCollect = −الأجر`،
         //    **صفر كتابة على شوبيفاي**. كل الشروط بتتعاد هنا (مفيش تصديق للمتصفح): الأوردر لسه feeOnly · المشوار خلص · مفيش صف أجر قبل كده · نفس المندوب.
         if (feeOnly === true) {
@@ -3035,6 +3083,67 @@ export default {
           return json({ success: true, status: 'success', actions, logged, logError, orderId: numericId, refundId: refundResult.refundId, amount: parsedAmount.toFixed(2) }, 200, request);
         }
         return json({ success: false, status: 'error', error: refundResult.error, actions }, 200, request);
+      }
+
+      // ── ACTION: extraShipping (v3.32.0) ───────────────────────────
+      // جلسة شحن إضافي لوحدها (من غير تحصيل/استرداد): صف علامة D1 **لكل أوردر شحن إضافي** — صفر كتابة على شوبيفاي.
+      // الصفحة بتنده الأكشن ده مرة لكل بند من `sessionMeta.extraShipping`، بنفس `batchId`/`sessionMeta`.
+      if (action === 'extraShipping') {
+        const { employee, orderName, batchId, sessionMeta, orderMeta, extraAmount } = bodyData;
+        const blocked = (error) => json({ success: false, status: 'error', blocked: true, error, actions: [] }, 200, request);
+        const sm  = sessionMeta || {};
+        const amt = parseFloat(extraAmount);
+        if (!(amt > 0)) return blocked('⛔ مبلغ الشحن الإضافي لازم يكون أكبر من 0 — العملية اتوقفت من غير أي كتابة.');
+        if (!batchId)   return blocked('⛔ رقم الجلسة (batchId) مطلوب — العملية اتوقفت من غير أي كتابة.');
+        const xsErr = extraShippingGuard(sm, null);
+        if (xsErr) return blocked(xsErr);
+        const xs   = Array.isArray(sm.extraShipping) ? sm.extraShipping : [];
+        const mine = xs.find(x => String(x && x.orderId) === String(numericId));
+        if (!mine) return blocked('⛔ الأوردر ده مش في قايمة الشحن الإضافي بتاعة الجلسة — العملية اتوقفت من غير أي كتابة.');
+        if (Math.abs(parseFloat(mine.amount) - amt) > 0.005) return blocked(`⛔ المبلغ المبعوت (${amt.toFixed(2)}) ≠ المبلغ في قايمة الجلسة (${parseFloat(mine.amount).toFixed(2)}) — العملية اتوقفت من غير أي كتابة.`);
+        // الجلسة «إضافي فقط»: batchExpected لازم يطابق اللي الخزنة هتحسبه (orders = عدد البنود · collect = 0 · net = −الإجمالي)
+        const be = sm.batchExpected;
+        const totalXs = xs.reduce((t, x) => t + (parseFloat(x.amount) || 0), 0);
+        if (!be || Number(be.orders) !== xs.length || Math.abs(parseFloat(be.collect) || 0) > 0.005 || Math.abs((parseFloat(be.net) || 0) + totalXs) > 0.005) {
+          return blocked('⛔ بيانات الجلسة (batchExpected) مش متسقة مع بنود الشحن الإضافي — حدّث الصفحة. العملية اتوقفت من غير أي كتابة.');
+        }
+        let od;
+        try {
+          od = await getOrderDataById(env, numericId);
+        } catch (e) {
+          return json({ success: false, status: 'error', error: `تعذّر التحقق من الأوردر قبل تسجيل الشحن الإضافي (${e.message}) — مفيش أي حاجة اتسجّلت، أعد المحاولة`, actions: [] }, 200, request);
+        }
+        if (!od) return json({ success: false, status: 'error', error: 'الأوردر مش موجود على شوبيفاي — التسجيل اتوقف', actions: [] }, 200, request);
+        const sCour = String(sm.courier || '').trim().toLowerCase(), oCour = String(od.courier || '').trim().toLowerCase();
+        if (!oCour) return blocked('⛔ الأوردر ده بلا مندوب على شوبيفاي — حدد المندوب الأول. العملية اتوقفت من غير أي كتابة.');
+        if (sCour && sCour !== oCour) return blocked(`⛔ مندوب الأوردر على شوبيفاي (${od.courier}) غير مندوب الجلسة (${sm.courier}) — الشحن الإضافي لازم يبقى لنفس المندوب. العملية اتوقفت من غير أي كتابة.`);
+        // إعادة الإرسال آمنة: نفس الجلسة + نفس الأوردر = اتسجّل قبل كده (بنرجّع نجاح من غير كتابة تانية)
+        try {
+          const since = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+          const hit = await env.DB.prepare(
+            `SELECT id FROM logs WHERE tool = ? AND order_id = ? AND type = 'payment' AND timestamp >= ?
+               AND json_extract(extra,'$.batchId') = ? AND json_extract(extra,'$.extraShippingOnly') = 1 LIMIT 1`
+          ).bind(TOOL_NAME, String(numericId), since, String(batchId)).first();
+          if (hit) return json({ success: true, status: 'success', already: true, actions: ['اتسجّل قبل كده في نفس الجلسة'], logged: true, orderId: numericId, extraShipping: true, amount: amt.toFixed(2) }, 200, request);
+        } catch (e) {
+          return json({ success: false, status: 'error', error: `تعذّر التأكد من تسجيل الأوردر قبل كده (D1: ${e.message}) — مفيش أي حاجة اتسجّلت، أعد المحاولة`, actions: [] }, 200, request);
+        }
+        const actions = ['بدون أي تسجيل على شوبيفاي — شحن إضافي بلا تحصيل (صف علامة للخزنة)'];
+        const { logged, logError } = await safeWriteLog(env.DB, {
+          tool: TOOL_NAME, type: 'payment', employee: employee || null,
+          orderId: numericId, orderName: orderName || od.orderName || null,
+          valueAfter: 0, notes: `شحن إضافي بلا تحصيل — ${amt.toFixed(2)} ج`,
+          extra: {
+            ...buildPayExtra({
+              batchId, sessionMeta: sm, courier: sm.courier || od.courier, isRefund: false, result: 'success', actions,
+              orderMeta: { paymentSplit: orderMeta && orderMeta.paymentSplit, paymentAccounts: orderMeta && orderMeta.paymentAccounts, courierCollect: 0 },
+            }),
+            noCollection: true, extraShippingOnly: true, extraShippingAmount: amt.toFixed(2),
+          },
+        });
+        // الصف هو الأثر الوحيد — لو ما اتكتبش مفيش حاجة حصلت (إعادة المحاولة آمنة)
+        if (!logged) return json({ success: false, status: 'error', error: `الشحن الإضافي ما اتسجّلش في السجل (${logError || 'D1'}) — مفيش أي حاجة اتغيّرت، أعد المحاولة`, actions: [] }, 200, request);
+        return json({ success: true, status: 'success', actions, logged, logError, orderId: numericId, extraShipping: true, amount: amt.toFixed(2) }, 200, request);
       }
 
       // ── ACTION: getCourierValues ──────────────────────────────────
