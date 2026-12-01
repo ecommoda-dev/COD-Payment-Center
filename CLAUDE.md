@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.31.0-blue)
+![version](https://img.shields.io/badge/worker-v3.32.0-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.31.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.32.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,17 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🚚 Worker v3.32.0 — الشحن الإضافي: جلسة لوحدها + حارس «المبلغ > 0» (01-12-2026 · طلب أحمد)
+
+- 🆕 **`extraShipping`** (POST + `action` · `orderId` مطلوب · **D1 بس، صفر كتابة على شوبيفاي**) — جلسة شحن إضافي من غير أي أوردر تحصيل/استرداد. قبل كده مستحيلة: الشحن الإضافي مش بيتكتب كصف، هو بيتنسخ جوّه `extra` على صفوف التحصيل/الاسترداد، والخزنة (`Treasury-Ledger`) بتبني الجلسات من صفوف `payment`/`refund` بس.
+- ✅ **الحل (اختيار أحمد ②): صف علامة لكل أوردر شحن إضافي** — `type='payment'` · `value_after=0` · `extra.courierCollect=0` · `extra.noCollection=true` · `extra.extraShippingOnly=true` · `extra.extraShippingAmount` · ونسخة الجلسة (`extraShipping[]` · `extraShippingTotal` · `batchExpected` · `sessionPaymentMethods`) على كل صف. الصفحة بتنده الأكشن مرة لكل بند بنفس `batchId`.
+  - **الخزنة ما اتغيّرتش** (متأكَّد من قراءة كودها): `buildSession` بيقبل `courierCollect=0`، المتوقع = 0 − مجموع الشحن الإضافي، `batchExpected.orders` = عدد الأوردرات الإضافية، و`buildEntries` بيكتب حركة صفر على أوردر العلامة + حركة `−المبلغ` (Extra Shipping) على كل أوردر. ⚠️ **أثر معروف:** سطر «CASH_IN 0.00» زيادة لكل أوردر في سجل الأوردر على شوبيفاي (`custom.treasury_log`).
+  - **التحققات قبل أي كتابة:** المبلغ > 0 · الأوردر في `sessionMeta.extraShipping` بنفس المبلغ · `batchExpected` متسق (orders = عدد البنود · collect = 0 · net = −الإجمالي) · الأوردر موجود على شوبيفاي وله مندوب · **مندوب الأوردر = مندوب الجلسة** (قرار أحمد: توحيد المندوب) · إعادة الإرسال آمنة (نفس `batchId` + الأوردر ← `already:true` بلا كتابة · نافذة 3 أيام) · فشل قراءة شوبيفاي أو D1 = وقف نضيف.
+  - لو صف اتكتب وصف فشل: الخزنة بتعلّم الجلسة «ناقصة» (`batchExpected.orders` > الصفوف). الإعادة بنفس `batchId` بتكمّل الباقي (`already` للي اتكتب).
+- 🔴 **حارس `extraShippingGuard` على `pay` و`refund`** (قبل أي كتابة — شوبيفاي · KV · D1): بند شحن إضافي مبلغه ≤ 0 أو فاضي · الإجمالي ≠ مجموع البنود · بند مكرر · نفس أوردر الصف نفسه = `blocked:true`. السبب: الخزنة بتحجب الجلسة كلها بـ «بند شحن إضافي ناقص أو مبلغه مش صالح» — صفحة قديمة كانت بتسجّل مبلغ فاضي والخزنة بتحجب بعدها بلا ما حد ياخد باله.
+- 🔴 **`codPayment.min = 3.32.0` — انشر الـ Worker قبل الصفحة** (على Worker أقدم جلسة الشحن الإضافي لوحده بتفشل «action غير معروف» ومبلغ الصفر بيعدّي).
+- فحص: `extra-shipping-check.mjs` **39** + الفحوصات القديمة (بندا النسخة اتحدّثوا). ⚠️ ما اتجرّبش على شوبيفاي/D1/الخزنة حقيقيين — أول جلسة حقيقية: أوردر واحد بمبلغ صغير، وراجع في الخزنة إنها ظهرت «صالحة» بمتوقع سالب.
 
 ## 🗓️ Worker v3.31.0 — أرضية 01-10-2026 + `getReadyForCollection` (01-12-2026 · طلب أحمد)
 
@@ -462,6 +473,7 @@
 | `bostaValidate` · `bostaPay` | POST | 🆕 v3.11.0 — فحص/تسجيل صفوف ملف Cash Cycles (بوسطة) |
 | `bostaS1Check` · `bostaPayS1` | POST | 🆕 v3.13.0 — فحص S1 من بوسطة مباشرة (قراءة) وتسجيله في D1 بس (بتأكيد الموظف) |
 | `getReadyForCollection` | POST | 🆕 v3.31.0 — كل الأوردرات الجاهزة للتحصيل لكل المناديب من 01-10-2026 |
+| `extraShipping` | POST | 🆕 v3.32.0 — جلسة شحن إضافي لوحدها: صف علامة D1 لكل أوردر (بلا كتابة على شوبيفاي) |
 | `bostaPartialList` · `bostaPartialCheck` · `bostaPartialPay` | POST | 🆕 v3.19.0 — «استرداد جزئي بوسطة»: الطابور · الفحص · استرداد الباقي (شوبيفاي + صف D1 معلّم) |
 
 ## D1
