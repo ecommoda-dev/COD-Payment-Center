@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.29.0-blue)
+![version](https://img.shields.io/badge/worker-v3.31.0-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.30.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.31.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,15 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🗓️ Worker v3.31.0 — أرضية 01-10-2026 + `getReadyForCollection` (01-12-2026 · طلب أحمد)
+
+- 🔴 **`getCourierOrders`** (بحث المندوب من شوبيفاي مباشرة) بقى بيبدأ من **`COLLECT_MIN_CREATED`** = 01-10-2026 بتوقيت القاهرة (`2026-09-30T21:00:00Z`، كان `2026-04-01`). أي أوردر أقدم مابيتجابش. القيمة ثابتة لأن أكتوبر لسه UTC+3.
+- 🆕 **`getReadyForCollection`** (POST + `action` · قراءة بس · بلا باراميترات) — لتاب «جاهز للتحصيل» في المركز: كل أوردرات **كل المناديب** (ماعدا Bosta) الجاهزة للتحصيل من 01-10-2026. نفس شكل رد `getCourierOrders` + `byCourier {مندوب:{count,total}}` + `readyAt` + `minCreatedAt`.
+  - الاستعلام: `financial_status:pending|partially_paid` + S1 Delivered/Returned + المندوب من قيم choices (من غير Bosta). + المسجّلين مسبقًا (`PRE_REG_KV`) بـ`nodes(ids:)` (مدفوعين على شوبيفاي فمش بيظهروا في الفلتر المالي).
+  - القبول: `canMarkAsPaid` أو مسجّل مسبقًا، و S2 فاضي/Returned (نفس `shapeCourierOrder` المشتركة مع `getCourierOrders`).
+  - ⛔ مفيش «مستحق استرداد» (كان هيحتاج مسح كل المدفوع) · سقف 30 صفحة (`truncated:true`).
+- 🔴 `codPayment.min = 3.31.0` — انشر الـ Worker قبل الصفحة. فحص: `ready-collect-check.mjs` **12** + الفحوصات القديمة (بندا النسخة اتحدّثوا). ⚠️ ما اتجرّبش على شوبيفاي حقيقية — تكلفة الاستعلام مش مقيسة.
 
 ## 🛡️ Worker v3.30.0 — شبكة أمان ضد فشل تصحيح `partial-delivery-worker` (30-11-2026 · #67763)
 
@@ -452,6 +461,7 @@
 | `getCourierValues` · `getCourierOrders` · `getCourierOrdersToday` | POST | أوردرات المندوب + استيراد تسليمات اليوم |
 | `bostaValidate` · `bostaPay` | POST | 🆕 v3.11.0 — فحص/تسجيل صفوف ملف Cash Cycles (بوسطة) |
 | `bostaS1Check` · `bostaPayS1` | POST | 🆕 v3.13.0 — فحص S1 من بوسطة مباشرة (قراءة) وتسجيله في D1 بس (بتأكيد الموظف) |
+| `getReadyForCollection` | POST | 🆕 v3.31.0 — كل الأوردرات الجاهزة للتحصيل لكل المناديب من 01-10-2026 |
 | `bostaPartialList` · `bostaPartialCheck` · `bostaPartialPay` | POST | 🆕 v3.19.0 — «استرداد جزئي بوسطة»: الطابور · الفحص · استرداد الباقي (شوبيفاي + صف D1 معلّم) |
 
 ## D1
