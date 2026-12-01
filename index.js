@@ -1,6 +1,15 @@
 /**
- * cod-payment-center-worker  (v3.32.0)
+ * cod-payment-center-worker  (v3.33.0)
  * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.33.0 — «تسليمات اليوم» بتشيل الأوردر الخالص (02-12-2026 · طلب أحمد):
+ *   `getCourierOrdersToday` كان بيرجّع كل أوردر اتسجّل Delivered النهارده من D1 من غير أي فلتر مالي، فالأوردر اللي اتحصّل خلاص (رصيده صفر) كان بيظهر «✓ مؤهل»
+ *   ومحدَّد في «تحصيل المناديب» (بعكس «جاهز للتحصيل» وبحث شوبيفاي المباشر — الاتنين بيفلتروا `pending|partially_paid`).
+ *   ✅ الأوردر بيتشال لو الشروط التلاتة اتحققت مع بعض (`isSettledNormalOrder`): الرصيد الحقيقي = 0 · **مش مسجّل مسبقًا** · **S2 فاضي** (مفيش دورة مرتجع/استبدال).
+ *   ⛔ بيفضل: رصيد > 0 (تحصيل) · رصيد < 0 (مستحق استرداد) · مسجّل مسبقًا · أي أوردر S2 فيه قيمة حتى برصيد صفر (احتمال «أجر مشوار فقط» v3.28.0 — `preview` هو اللي يحسم).
+ *   صفر تغيير في عقد الرد ولا في أي حقل — الأوردرات المشالة بس بتختفي. `codPayment.min` ما اترفعش (الصفحة مش معتمدة على سلوك جديد).
+ *   ⚠️ أوردر S2 = Returned ورصيده صفر وأجره اتسجّل قبل كده لسه بيظهر (`preview` بيقول `already_recorded`) — تفريقه محتاج D1 لكل أوردر (N+1).
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.32.0 — الشحن الإضافي: جلسة لوحدها + حارس «المبلغ > 0» (01-12-2026 · طلب أحمد):
@@ -482,7 +491,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.32.0';
+const WORKER_VERSION = 'v3.33.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1044,6 +1053,13 @@ function todayCairoDate() {
   const d = new Date(Date.now() + cairoOffsetMsAt(Date.now()));
   const p = n => String(n).padStart(2, '0');
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
+}
+
+// ─── §TODAY-IMPORT::isSettledNormalOrder (v3.33.0) ───
+// أوردر «خالص»: اتحصّل بالكامل (رصيد صفر) ومالوش أي سبب يتعرض تاني — مش مسجّل مسبقًا ومفيش دورة مرتجع/استبدال (S2 فاضي).
+// أي S2 (حتى Returned) أو رصيد ≠ 0 أو تسجيل مسبق = بيفضل (تحصيل · استرداد · أجر مشوار فقط). القرار النهائي في preview.
+function isSettledNormalOrder({ balance, preRegistered, s2 }) {
+  return Math.abs(Number(balance)) < 0.005 && !preRegistered && !s2;
 }
 
 // ─── §TODAY-IMPORT::fetchTodayDeliveredOrderIds ───
@@ -3346,6 +3362,7 @@ export default {
 
         const pendingMap = await listPendingPreReg(env);
         const fetchedOrders = [];
+        let settledSkipped = 0;   // 🆕 v3.33.0
 
         const gqlQuery = `
           query getOrdersByIds($ids: [ID!]!) {
@@ -3416,6 +3433,9 @@ export default {
               displayItems    = pending.lineItems || lineItems;
             }
 
+            // 🆕 v3.33.0 — الأوردر الخالص (اتحصّل · رصيد صفر · بلا تسجيل مسبق · بلا S2) مابيتعرضش
+            if (isSettledNormalOrder({ balance: outstanding, preRegistered, s2 })) { settledSkipped++; continue; }
+
             fetchedOrders.push({
               id: nId, orderId: nId, orderName: node.name,
               amount: amountToCollect.toFixed(2), subtotal: displaySubtotal.toFixed(2), shippingAmount: displayShipping.toFixed(2),
@@ -3425,7 +3445,7 @@ export default {
           }
         }
 
-        return json({ success: true, orders: fetchedOrders, count: fetchedOrders.length }, 200, request);
+        return json({ success: true, orders: fetchedOrders, count: fetchedOrders.length, settledSkipped }, 200, request);
       }
       // ──────────────────────────────────────────────────────────────
 
