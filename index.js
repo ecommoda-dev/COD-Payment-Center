@@ -1,8 +1,17 @@
 /**
- * cod-payment-center-worker  (v3.33.0)
+ * cod-payment-center-worker  (v3.34.0)
  * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
  *
  * ─────────────────────────────────────────────────────────────────────────
+ * v3.34.0 — «جاهز للتحصيل» بيعرض «مستحق استرداد» (08-12-2026 · طلب أحمد · #67984):
+ *   🔴 #67984 (مدفوع 1,825 · إجماليه الحالي 75 بعد مرتجعين ⇒ رصيد −1,750) ما كانش بيظهر: استعلام التاب بفلتر `financial_status:pending|partially_paid` والأوردر `PAID`،
+ *      والتسجيل المسبق اتمسح. (ومعاه #63100: −2,600 من 01-11 بلا صف استرداد.)
+ *   ✅ استعلام رابع في `getReadyForCollection`: `financial_status:paid` + S1 Delivered/Returned + مندوب (من غير Bosta) + أرضية 01-10 + **عليه Return** (أي حالة ما عدا NO_RETURN).
+ *      شوبيفاي مابتفلترش بالرصيد (رقم محسوب)، والتضييق بالـ Return مقيس: 93 أوردر مناديب مقابل 2,025 PAID. الرصيد بيتحسب في الـ Worker (`courierBalance`) والقبول من `shapeCourierOrder` زي ما هو.
+ *   🔴 **قرار أحمد:** أوردر دورة S2 بتاعته لسه شغّالة (Ready/Shipped/Confirmed…) ورصيده سالب **يستنى** — `shapeCourierOrder` بيرفض أي S2 غير Returned (مابقاش جديد).
+ *   ➕ الرد فيه `refundDueCount` (عدد صفوف الاسترداد في القايمة) — حقل إضافي. سقف 30 صفحة لكل استعلام والاقتطاع = `truncated`. صفر تغيير في عقد أي حقل موجود، `codPayment.min` ما اترفعش (الصفحة بتعرض الصف بمبلغ سالب زي أي استرداد).
+ *   ⚠️ مقيس على عيّنة: 300 أوردر PAID بلا Return = صفر رصيد سالب (مؤشر مش إثبات — تعديل أوردر من CS بلا Return مش مغطّى). تكلفة الاستعلام على شوبيفاي مش مقيسة (`queryCost` في `?action=diag`).
+
  * v3.33.0 — «تسليمات اليوم» بتشيل الأوردر الخالص (02-12-2026 · طلب أحمد):
  *   `getCourierOrdersToday` كان بيرجّع كل أوردر اتسجّل Delivered النهارده من D1 من غير أي فلتر مالي، فالأوردر اللي اتحصّل خلاص (رصيده صفر) كان بيظهر «✓ مؤهل»
  *   ومحدَّد في «تحصيل المناديب» (بعكس «جاهز للتحصيل» وبحث شوبيفاي المباشر — الاتنين بيفلتروا `pending|partially_paid`).
@@ -491,7 +500,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.33.0';
+const WORKER_VERSION = 'v3.34.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1941,6 +1950,8 @@ const COURIER_BALANCE_FIELDS = `currentTotalPriceSet { shopMoney { amount } } ne
 // ⛔ ماتتغيّرش من غير قرار أحمد — أي أوردر أقدم مابيتجابش.
 const COLLECT_MIN_CREATED = '2026-09-30T21:00:00Z';
 const READY_COLLECT_MAX_PAGES = 30;
+// 🆕 v3.34.0 — حالات الـ Return اللي بتخلّي الأوردر المدفوع مرشّح «مستحق استرداد» (كل القيم ما عدا NO_RETURN).
+const READY_REFUND_RETURN_Q = ['RETURNED', 'IN_PROGRESS', 'RETURN_REQUESTED', 'INSPECTION_COMPLETE', 'RETURN_FAILED'].map(v => `return_status:${v}`).join(' OR ');
 
 // 🆕 v3.31.0 — شكل صف أوردر المندوب (نفس شكل getCourierOrders القديم بالحرف) — مصدر واحد.
 // بيرجّع null لو الأوردر مش قابل للتحصيل (S2 مش Returned، أو مش قابل للدفع ومش مسجّل مسبقًا ومش استرداد).
@@ -3315,6 +3326,19 @@ export default {
           for (const node of (data?.data?.nodes || [])) accept(node);
         }
 
+        // ④ 🆕 v3.34.0 — «مستحق استرداد»: أوردر مدفوع (PAID) عليه Return ورصيده الحقيقي سالب (العميل له فلوس) — شوبيفاي مابتقدرش تفلتر بالرصيد
+        //    (رقم محسوب)، فبنضيّق بوجود Return (≈ 93 أوردر لمناديب مقابل 2,025 PAID كلها — مقيس 08-12-2026) ونحسب الرصيد في الـ Worker.
+        //    القبول نفسه: `shapeCourierOrder` (رصيد < 0 · S2 فاضي أو Returned — دورة S2 شغّالة = يستنى) + `accept` (مندوب · أرضية · S1).
+        const refundQueryStr = `financial_status:paid AND (metafields.custom.manual_status:Delivered OR metafields.custom.manual_status:Returned) AND (${courierQ}) AND created_at:>='${COLLECT_MIN_CREATED}' AND (${READY_REFUND_RETURN_Q})`;
+        let refundCursor = null, refundHasNext = true, refundPages = 0, refundDue = 0;
+        while (refundHasNext && refundPages++ < READY_COLLECT_MAX_PAGES) {
+          const data = await shopifyGQL(env, token, listQuery, { query: refundQueryStr, after: refundCursor }, 'getReadyForCollection.refund');
+          const od = data?.data?.orders;
+          if (!od) throw new Error('getReadyForCollection: شوبيفاي ما رجّعتش أوردرات المرتجع المدفوعة — الاستعلام فشل');
+          for (const edge of od.edges) { const before = orders.length; accept(edge.node); if (orders.length > before && orders[orders.length - 1].amount.startsWith('-')) refundDue++; }
+          refundHasNext = od.pageInfo.hasNextPage; refundCursor = od.pageInfo.endCursor;
+        }
+
         orders.sort((a, b) => a.courier.localeCompare(b.courier) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
         const byCourier = {};
         for (const o of orders) {
@@ -3323,8 +3347,8 @@ export default {
         }
         for (const k of Object.keys(byCourier)) byCourier[k].total = Number(byCourier[k].total.toFixed(2));
 
-        const out = { success: true, orders, count: orders.length, byCourier, readyAt: new Date().toISOString(), minCreatedAt: COLLECT_MIN_CREATED };
-        if (hasNextPage) {
+        const out = { success: true, orders, count: orders.length, byCourier, readyAt: new Date().toISOString(), minCreatedAt: COLLECT_MIN_CREATED, refundDueCount: refundDue };
+        if (hasNextPage || refundHasNext) {
           out.truncated = true;
           out.warning = `النتيجة اتقصّت عند ${orders.length} أوردر (سقف ${READY_COLLECT_MAX_PAGES} صفحة) — فيه أوردرات تانية جاهزة مش معروضة.`;
         }
