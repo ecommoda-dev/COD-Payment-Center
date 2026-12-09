@@ -500,7 +500,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.34.0';
+const WORKER_VERSION = 'v3.35.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -965,7 +965,7 @@ async function checkPartialDeliveryMismatch(env, numericId, pending) {
        ORDER BY timestamp DESC LIMIT 20`
     ).bind(String(numericId), sinceTs).all());
   } catch { return null; }   // فحص إضافي بس — فشله ما يوقّفش preview/pay
-  if (!rows?.length) return null;
+  if (!rows?.length) return checkPreRegVsNetPayment(env, numericId, pending);   // 🆕 v3.35.0 — مفيش صف ناجح؟ نبص على شوبيفاي نفسها
   const pendingSkus = new Set(pending.lineItems.filter(li => li?.sku).map(li => li.sku));
   for (const row of rows) {
     let extra; try { extra = JSON.parse(row.extra || '{}'); } catch { continue; }
@@ -975,6 +975,37 @@ async function checkPartialDeliveryMismatch(env, numericId, pending) {
       }
     }
   }
+  return checkPreRegVsNetPayment(env, numericId, pending);
+}
+
+// ─── §PREREG::checkPreRegVsNetPayment (v3.35.0 · 09-12-2026 · #69516) ───
+// 🔴 **العطل اللي اتكشف على #69516:** شبكة الأمان اللي فوق بتعتمد على صفوف D1 (`result ∈ success/warning` + `extra.removedItems`).
+//    التسليم الجزئي نفّذ الاسترداد (2,800) على شوبيفاي لكن رجّع «فشل» (صف `remove_failed` بـ`result=error` — بيتستبعد)، والمحاولة التانية
+//    سجّلت `warning` من غير `removedItems` — فالشبكة ما مسكتش حاجة، وأداة التحصيل عرضت 8,075 والمدفوع الصافي الفعلي 5,275.
+// ✅ **الفحص هنا مبني على شوبيفاي نفسها (الحقيقة)، مش على نتيجة صف D1:** لو فيه **أي** صف `partial_delivery` للأوردر بعد التسجيل المسبق
+//    (أي نتيجة — حتى `error`) **و** مبلغ التسجيل المسبق أكبر من المدفوع الصافي الفعلي ← منع بسبب مكتوب.
+// ⛔ **مقصود إنه ضيّق:** مفيش صف تسليم جزئي = مفيش فحص (استرداد خدمة عملاء بعد التسجيل ممكن يكون شرعي في دورة S2، فمنع عام كان هيطلّع إنذارات كاذبة).
+// قراءة بس · فشله (D1/شوبيفاي) ما يوقّفش preview/pay — نفس تساهل الفحص الأصلي.
+async function checkPreRegVsNetPayment(env, numericId, pending) {
+  const amount = parseFloat(pending?.amount);
+  if (!Number.isFinite(amount)) return null;
+  const sinceTs = pending.preRegisteredAt || '1970-01-01T00:00:00.000Z';
+  try {
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM logs WHERE tool = 'partial_delivery' AND order_id = ? AND timestamp > ?`
+    ).bind(String(numericId), sinceTs).first();
+    if (!row?.n) return null;
+    const token = await getAccessToken(env);
+    if (!token) return null;
+    const data = await shopifyGQL(env, token,
+      `query PreRegNetCheck($id: ID!) { order(id: $id) { netPaymentSet { shopMoney { amount } } } }`,
+      { id: `gid://shopify/Order/${numericId}` }, 'prereg_net_check');
+    const net = parseFloat(data?.data?.order?.netPaymentSet?.shopMoney?.amount ?? 'NaN');
+    if (Number.isFinite(net) && amount > net + 0.01) {
+      return `⛔ مبلغ التسجيل المسبق (${amount.toFixed(2)} ج) أكبر من المدفوع الصافي الفعلي على شوبيفاي (${net.toFixed(2)} ج) بعد تسليم جزئي — `
+        + 'الاسترداد اتعمل على شوبيفاي لكن PRE_REG_KV ما اتصحّحش. شغّل «التسليم الجزئي» على الأوردر تاني (بيكمّل الناقص تلقائيًا) أو صحّح المفتاح يدويًا قبل أي تحصيل.';
+    }
+  } catch { /* فحص إضافي بس */ }
   return null;
 }
 
