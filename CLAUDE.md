@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.33.0-blue)
+![version](https://img.shields.io/badge/worker-v3.35.0-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.33.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.35.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,17 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🛡️ Worker v3.35.0 — شبكة أمان التسجيل المسبق بقت مبنية على شوبيفاي (09-12-2026 · #69516)
+
+- 🔴 **العطل:** `checkPartialDeliveryMismatch` (v3.30.0) كانت بتعتمد على صفوف D1 (`result ∈ success/warning` + `extra.removedItems`). على #69516 التسليم الجزئي نفّذ استرداد 2,800 على شوبيفاي ورجّع «فشل»
+  (صف `remove_failed` · `result=error` ← بيتستبعد)، والمحاولة التانية سجّلت `warning` بلا `removedItems` ← الشبكة ما مسكتش، وأداة التحصيل عرضت 8,075 (صافي المندوب 8,000) والمدفوع الصافي الفعلي 5,275.
+  السبب الأصلي في `partial-delivery-worker` (≤ 1.6.0: `LEGACY_RESTOCK` مرفوض + اعتبار `userErrors` فشل كامل) واتصلّح في **1.7.0**.
+- ✅ **`checkPreRegVsNetPayment`:** لو فيه **أي** صف `tool='partial_delivery'` للأوردر بعد وقت التسجيل المسبق (أي نتيجة) **و** `pending.amount` > `netPaymentSet` الفعلي على شوبيفاي ← `preRegBlock` (preview) / `blocked:true` (pay) بسبب مكتوب
+  بالمبلغين وبيقول يعيد «التسليم الجزئي» (v1.7.0 بيكمّل الناقص تلقائيًا) أو يصحّح KV. بتتنادى من `checkPartialDeliveryMismatch` فمتوصّلة في نفس المكانين.
+- ⛔ **ضيّق عن قصد:** مفيش صف تسليم جزئي = مفيش فحص ولا نداء شوبيفاي — منع عام على «المبلغ > المدفوع الصافي» كان هيطلّع إنذار كاذب على استرداد خدمة عملاء شرعي بعد التسجيل المسبق (دورة S2). فشل D1/شوبيفاي = بلا منع (فحص إضافي).
+- 🔴 صفر تغيير في عقد الخزنة ولا أي حقل موجود · `codPayment.min` ما اترفعش (الصفحة بتعرض `preRegBlock` أصلاً).
+- فحص: `prereg-net-check.mjs` **7** + الفحوصات القديمة (بندا النسخة اتحدّثوا لـ`v3.35.0`). ⚠️ ما اتجرّبش على شوبيفاي/D1 حقيقيين.
 
 ## 🧹 Worker v3.33.0 — «تسليمات اليوم» بتشيل الأوردر الخالص (02-12-2026 · طلب أحمد)
 
@@ -734,3 +745,5 @@ git show 505f84b:3.0.html
 
 
 آخر تحديث: 30-11-2026 — **Worker v3.30.0: شبكة أمان قراءة بس ضد فشل تصحيح `partial-delivery-worker` بعد حذف منتج من أوردر مسجّل مسبقًا (`checkPartialDeliveryMismatch`) · #67763** — الشرح في قسم v3.30.0. صفر اعتماد من الصفحة، `codPayment.min` ما اترفعش.
+
+آخر تحديث: 09-12-2026 — **Worker v3.35.0: شبكة أمان التسجيل المسبق مبنية على شوبيفاي (المبلغ المسجّل مسبقًا > المدفوع الصافي بعد تسليم جزئي) · #69516** — الشرح في قسم v3.35.0.
