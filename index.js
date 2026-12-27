@@ -1,6 +1,16 @@
 /**
- * cod-payment-center-worker  (v3.34.0)
- * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
+ * cod-payment-center-worker  (v3.36.0)
+ * skills: worker-builder v3.7.0 · constants v6.5.0(§1 API Version فقط — باقي البنود ماتراجعتش) · graphql-helper v3.4.0(§1B-ب/ج API Version فقط — باقي البنود ماتراجعتش) · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 27-12-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.36.0 — Shopify Admin API 2026-01 → 2026-10 (27-12-2026):
+ *   🔴 `refundCreate` بقى بـ `@idempotent(key: $k)` (إلزامي من 2026-04 — من غيره BAD_REQUEST ومفيش استرداد). المفتاح بيتولّد عند المنادي مرة واحدة
+ *      (يدوي: `requestId` الضغطة أو احتياطي أوردر+مبلغ+توزيع · بوسطة: أوردر+تتبع+نوع · بوسطة الجزئي: أوردر+تتبع+مبلغ). «الأوردر مشغول» ← قراءة
+ *      `order.refunds` قبل الحكم · MISMATCH بنص الرسالة · replay (createdAt أقدم من بداية النداء − ١٠ ث) ← warning. التفاصيل جنب `createRefund` (§SHOPIFY::refund idempotency).
+ *      حارس الصف المكرر في كل المنادين: الصف الجديد بيشيل `extra.refundId`، ولو نفس الـ refund متسجّل قبل كده ← مفيش صف D1 تاني (`refundLogDedupe`).
+ *   🔄 الإصدار المثبّت: `shopifyGQL` (graphql.json) + `createTransaction` (REST `transactions.json` — اتجرّب حيًا على 2026-10 بلا تعديل) → `2026-10`.
+ *   ✅ كل مستندات GraphQL اتفحصت على 2026-10 (probe) · فلاتر الميتافيلد (courier/manual_status) اتجرّبت قراءة حيّة. مفيش حقل deprecated مستخدم.
+ *   صفر تغيير في عقد أي حقل موجود (حقول إضافية بس: `warning`/`replayed`/`alreadyLogged`/`uncertain` + `extra.refundId`) · `codPayment.min` ما اترفعش.
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.34.0 — «جاهز للتحصيل» بيعرض «مستحق استرداد» (08-12-2026 · طلب أحمد · #67984):
@@ -500,7 +510,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.35.0';
+const WORKER_VERSION = 'v3.36.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1310,7 +1320,7 @@ const GQL_RETRY_DELAYS_MS = [400, 900, 1800];
 
 async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify') {
   assertEnv(env, ['SHOP_DOMAIN']);
-  const url = `https://${env.SHOP_DOMAIN}/admin/api/2026-01/graphql.json`.replace(/\/$/, '');
+  const url = `https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`.replace(/\/$/, '');
 
   for (let attempt = 0; ; attempt++) {
     let resp;
@@ -1835,7 +1845,7 @@ async function getOrderIdByName(env, orderNumber) {
 
 async function createTransaction(token, env, numericOrderId, amount) {
   const res = await fetch(
-    `https://${env.SHOP_DOMAIN}/admin/api/2026-01/orders/${numericOrderId}/transactions.json`,
+    `https://${env.SHOP_DOMAIN}/admin/api/2026-10/orders/${numericOrderId}/transactions.json`,
     {
       method:  'POST',
       headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },

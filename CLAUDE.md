@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.35.0-blue)
+![version](https://img.shields.io/badge/worker-v3.36.0-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.35.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.36.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,26 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🔁 Worker v3.36.0 — Shopify Admin API 2026-01 → 2026-10 + `@idempotent` على `refundCreate` (27-12-2026)
+
+- 🔴 **`refundCreate` بقى بـ `@idempotent(key: $k)`** (`createRefund`) — إلزامي من 2026-04: من غيره `BAD_REQUEST` top-level ومفيش استرداد (و2026-01 بيتنقل لوحده لـ 2026-04 بعد 16-01-2027). الـ directive مقبول على 2026-01 — commit الإصلاح (`fix(2026-10)`) منفصل عن commit الإصدار عشان يتختبر الأول.
+  - المفتاح بيتولّد **عند المنادي مرة واحدة** (قبل retry بتاع `shopifyGQL` — `GQL_RETRY_DELAYS_MS` ما اتغيّرتش) و`createRefund` بترمي لو فاضي. صفر وقت/عشوائي (قرار أحمد 19-11-2026):
+
+    | المنادي | المفتاح |
+    |---|---|
+    | `refund` اليدوي | `cod-refund:{order}:req:{requestId}` لو الصفحة بعتت `requestId` — وإلا `cod-refund:{order}:{amount}:{parentId=amount,…}` |
+    | `bostaPay` + `bostaPayS1` (نفس `bostaRefundNote`) | `bosta-refund:{order}:{tracking}:{type}` |
+    | `bostaPartialPay` (`partialNote`) | `bosta-partial:{order}:{tracking}:{amountP}` |
+
+  - ⚠️ **الصفحة (`COD-Payment-Center.html` في المركز) لسه مابتبعتش `requestId`** — فالاسترداد اليدوي شغّال على المفتاح الاحتياطي. أثره: استردادين **مقصودين** بنفس المبلغ ونفس التوزيع على نفس الأوردر خلال ٢٤ ساعة ← التاني بيرجّع الأول (replay) ومفيش استرداد جديد — الـ Worker بيرجّع `status:'warning'` + `replayed:true` ونص تحذير، ومن غير صف D1 تاني لو صف الـ refund ده متسجّل (حارس الصف المكرر تحت). إضافة `requestId` (`crypto.randomUUID()` مرة لكل ضغطة) في صفحة المركز بتقفل ده — الـ Worker جاهز ومش محتاج `codPayment.min`.
+  - `userErrors { field message }` **من غير `code`** (إضافته بترفض الاستعلام كله). MISMATCH بيتعرف بنص «different request payload» ← رسالة «اتستخدم قبل كده بمدخلات مختلفة — راجع الأوردر».
+  - **replay** = الـ refund الراجع `createdAt` بتاعه أقدم من بداية النداء بأكتر من ١٠ ث (`REFUND_REPLAY_SKEW_MS` — هامش فرق الساعة؛ كانت ١٢٠ ث فـ replay بعد دقيقة كان بيعدّي كاسترداد جديد).
+  - 🔴 **حارس الصف المكرر (`refundLogDedupe`) — في الـ ٤ منادين (يدوي · `bostaPay` · `bostaPayS1` · `bostaPartialPay`):** كل صف `refund` جديد بعد `createRefund` بيشيل `extra.refundId`. قبل الكتابة بندوّر على صف `refund` لنفس الأوردر بنفس الـ id (`refundId` أو الحقول الأقدم `shopifyRefundId` / `partialRefund.shopifyRefundId` — بالرقم العددي، extra بيتقرا في JS): موجود ← **مفيش صف تاني** (`alreadyLogged:true` — الخزنة كانت هتعدّ الاسترداد مرتين) · مش موجود ← صف واحد. replay وقراءة السجل فشلت ← مفيش صف + `uncertain` (الإعادة آمنة: نفس المفتاح = نفس الـ refund)؛ refund جديد وقراءة السجل فشلت ← الصف بيتكتب عادي.
+  - «Order is temporarily unavailable to be modified.» ← **مش فشل نهائي**: بنقرا `order.refunds` (بعد 1.5 ثم 3 ثواني) ونقارن المبلغ + الملاحظة + حداثة الإنشاء. مطابق ← «اتعمل من طلب متوازي» **بلا صف D1** (الطلب التاني هو اللي بيكتب صفه — منعًا للعدّ مرتين في الخزنة) · مش مطابق ← «راجع استردادات الأوردر قبل أي إعادة».
+- 🔄 **الإصدار المثبّت `2026-10`:** `shopifyGQL` (`graphql.json`) + `createTransaction` (REST `transactions.json` — اتجرّب حيًا على 2026-10 بلا تعديل، `shopify-graphql-helper` Step 5).
+- ✅ **الفحص على 2026-10:** 16 مستند GraphQL (probe) كلهم عدّوا — `refundCreate` نفسه الـ MCP بيرفضه قبل التحقق (سياسة أمان)، فاتراجع بالـ schema (`RefundInput` · `Refund.createdAt` · `UserError` بلا `code`) + الـ directive اتأكد بـ probe على ميوتيشن تانية. فلاتر البحث (`custom.courier` · `custom.manual_status` · `return_status`) اتجرّبت قراءة حيّة. مفيش `displayFulfillmentStatus`/`barcode`/`fulfillableQuantity`/`paymentPending`/`orderUpdate` في الكود.
+- فحص: `idempotent-refund-check.mjs` **35** (حد الـ replay ١٠ ث · حارس الصف المكرر · `extra.refundId`) + الفحوصات القديمة (بندا النسخة اتحدّثوا لـ`v3.36.0`). ⚠️ ما اتجرّبش على شوبيفاي حقيقية — **أول اختبار حي:** استرداد يدوي صغير على 2026-01 (قبل الـ bump) ثم بعده، واسترداد بوسطة واحد؛ وراجع إن الـ refund واحد بس على شوبيفاي.
 
 ## 🛡️ Worker v3.35.0 — شبكة أمان التسجيل المسبق بقت مبنية على شوبيفاي (09-12-2026 · #69516)
 
@@ -656,10 +676,11 @@ git show 505f84b:3.0.html
 |---|---|
 | ecommoda-worker-builder | v3.7.0 |
 | ecommoda-html-builder | v6.6.0 |
-| ecommoda-constants | v3.1.0 |
+| ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
+| shopify-graphql-helper | v3.4.0 (§1B-ب/ج API Version فقط — `@idempotent` على `refundCreate` + الإصدار؛ باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 04-11-2026 (`index.js` بس — تعليق عقد القراءة + `check-log-values.mjs`) ·
-`index.js` v3.10.1 — والواجهة اتنقلت لريبو المركز (14-11-2026).
+آخر مطابقة: 27-12-2026 (`index.js` v3.36.0 — Shopify Admin API 2026-10 + `@idempotent` بس) ·
+السابقة: 04-11-2026 (`index.js` v3.10.1 — تعليق عقد القراءة + `check-log-values.mjs`) — والواجهة اتنقلت لريبو المركز (14-11-2026).
 🔴 **معلّقة من 16-09-2026 — تدوير `WORKER_SECRET` لمجموعة `delivery_cod_ops`**
 (قرار الدمج تحت مركز الشحن والتحصيل · القسم 🔴 فوق). من غيره `COD-Payment-Center.html`
 في المركز بترجّع `401` على كل نداء.
@@ -720,6 +741,7 @@ git show 505f84b:3.0.html
 
 ## مسائل مفتوحة
 
+- 🟡 **(v3.36.0) `requestId` للاسترداد اليدوي** — الـ Worker بيقبله، وصفحة المركز (`COD-Payment-Center.html`) لسه مابتبعتهوش، فالمفتاح الاحتياطي (أوردر + مبلغ + توزيع) هو الشغّال: استرداد تاني **مقصود** بنفس المبلغ على نفس الأوردر خلال ٢٤ ساعة بيرجع replay (تحذير `warning`) بدل استرداد جديد. الإصلاح في ريبو المركز: `crypto.randomUUID()` مرة لكل ضغطة في جسم `action:'refund'`.
 - 🟡 **(v3.30.0) `checkPartialDeliveryMismatch` ما اتجرّبش على صف تصحيح حقيقي** — `partial-delivery-worker` ≥ 1.6.0 لسه
   ما نزلتش حيًا وقت كتابة ده. وتسجيل `ecommoda-constants`/`shopify-graphql-helper` (عقد `PRE_REG_KV` الموسّع) لسه محتاج
   مراجعة أحمد — ملف مُعَدّ منفصل.
@@ -747,3 +769,5 @@ git show 505f84b:3.0.html
 آخر تحديث: 30-11-2026 — **Worker v3.30.0: شبكة أمان قراءة بس ضد فشل تصحيح `partial-delivery-worker` بعد حذف منتج من أوردر مسجّل مسبقًا (`checkPartialDeliveryMismatch`) · #67763** — الشرح في قسم v3.30.0. صفر اعتماد من الصفحة، `codPayment.min` ما اترفعش.
 
 آخر تحديث: 09-12-2026 — **Worker v3.35.0: شبكة أمان التسجيل المسبق مبنية على شوبيفاي (المبلغ المسجّل مسبقًا > المدفوع الصافي بعد تسليم جزئي) · #69516** — الشرح في قسم v3.35.0.
+
+آخر تحديث: 27-12-2026 — **Worker v3.36.0: Shopify Admin API 2026-01 → 2026-10 + `@idempotent(key:)` على `refundCreate` بمفتاح ثابت لكل منادي** — الشرح في قسم v3.36.0.
