@@ -1,6 +1,16 @@
 /**
- * cod-payment-center-worker  (v3.34.0)
- * skills: worker-builder v3.7.0 · constants v3.1.0 · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 16-11-2026
+ * cod-payment-center-worker  (v3.36.0)
+ * skills: worker-builder v3.7.0 · constants v6.5.0(§1 API Version فقط — باقي البنود ماتراجعتش) · graphql-helper v3.4.0(§1B-ب/ج API Version فقط — باقي البنود ماتراجعتش) · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 27-12-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.36.0 — Shopify Admin API 2026-01 → 2026-10 (27-12-2026):
+ *   🔴 `refundCreate` بقى بـ `@idempotent(key: $k)` (إلزامي من 2026-04 — من غيره BAD_REQUEST ومفيش استرداد). المفتاح بيتولّد عند المنادي مرة واحدة
+ *      (يدوي: `requestId` الضغطة أو احتياطي أوردر+مبلغ+توزيع · بوسطة: أوردر+تتبع+نوع · بوسطة الجزئي: أوردر+تتبع+مبلغ). «الأوردر مشغول» ← قراءة
+ *      `order.refunds` قبل الحكم · MISMATCH بنص الرسالة · replay (createdAt أقدم من بداية النداء − ١٠ ث) ← warning. التفاصيل جنب `createRefund` (§SHOPIFY::refund idempotency).
+ *      حارس الصف المكرر في كل المنادين: الصف الجديد بيشيل `extra.refundId`، ولو نفس الـ refund متسجّل قبل كده ← مفيش صف D1 تاني (`refundLogDedupe`).
+ *   🔄 الإصدار المثبّت: `shopifyGQL` (graphql.json) + `createTransaction` (REST `transactions.json` — اتجرّب حيًا على 2026-10 بلا تعديل) → `2026-10`.
+ *   ✅ كل مستندات GraphQL اتفحصت على 2026-10 (probe) · فلاتر الميتافيلد (courier/manual_status) اتجرّبت قراءة حيّة. مفيش حقل deprecated مستخدم.
+ *   صفر تغيير في عقد أي حقل موجود (حقول إضافية بس: `warning`/`replayed`/`alreadyLogged`/`uncertain` + `extra.refundId`) · `codPayment.min` ما اترفعش.
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.34.0 — «جاهز للتحصيل» بيعرض «مستحق استرداد» (08-12-2026 · طلب أحمد · #67984):
@@ -500,7 +510,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.35.0';
+const WORKER_VERSION = 'v3.36.0';
 
 // 🔴 توقيت القاهرة بـ`Intl` على Africa/Cairo — مش إزاحة ثابتة (v3.8.0).
 // كانت `CAIRO_OFFSET_HOURS = 3` ثابتة، ومصر رجعت UTC+2 يوم 29-10-2026 فكل حدود
@@ -1310,7 +1320,7 @@ const GQL_RETRY_DELAYS_MS = [400, 900, 1800];
 
 async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify') {
   assertEnv(env, ['SHOP_DOMAIN']);
-  const url = `https://${env.SHOP_DOMAIN}/admin/api/2026-01/graphql.json`.replace(/\/$/, '');
+  const url = `https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`.replace(/\/$/, '');
 
   for (let attempt = 0; ; attempt++) {
     let resp;
@@ -1835,7 +1845,7 @@ async function getOrderIdByName(env, orderNumber) {
 
 async function createTransaction(token, env, numericOrderId, amount) {
   const res = await fetch(
-    `https://${env.SHOP_DOMAIN}/admin/api/2026-01/orders/${numericOrderId}/transactions.json`,
+    `https://${env.SHOP_DOMAIN}/admin/api/2026-10/orders/${numericOrderId}/transactions.json`,
     {
       method:  'POST',
       headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
@@ -1869,7 +1879,54 @@ function allocateRefundTransactions(saleTransactions, totalAmount) {
   return { alloc, remaining };
 }
 
-async function createRefund(token, env, numericOrderId, saleTransactions, amount, currency, note = '') {
+// ─── §SHOPIFY::refund idempotency (2026-10 · shopify-graphql-helper v3.4.0 §1B-ب) ───
+// 🔴 `refundCreate` من غير `@idempotent(key:)` = top-level BAD_REQUEST من 2026-04 (يعني 2026-10 والـ fall-forward بعد 16-01-2027 كمان)
+//    — مفيش استرداد بيتعمل. والـ directive مقبول على 2026-01، فالإصلاح ده يتنشر ويتختبر قبل تغيير الإصدار.
+// 🔴 المفتاح بيتولّد **عند المنادي مرة واحدة** (قبل حلقة الـ retry بتاعة shopifyGQL — GQL_RETRY_DELAYS_MS زي ما هي)،
+//    ومشتق من الحدث المصدر — ⛔ ممنوع timestamp أو randomUUID هنا. شوبيفاي بتحفظ المفتاح ٢٤ ساعة.
+//      • يدوي (action refund): `cod-refund:{order}:req:{requestId}` لو الواجهة بعتت requestId (ضغطة واحدة)،
+//        وإلا الاحتياطي `cod-refund:{order}:{amount}:{parentId=amount,...}` (قرار أحمد 19-11-2026).
+//      • بوسطة (bostaPay + bostaPayS1 — نفس bostaRefundNote): `bosta-refund:{order}:{tracking}:{type}`.
+//      • بوسطة الجزئي (partialNote): `bosta-partial:{order}:{tracking}:{amountP}` — المبلغ جوّه المفتاح.
+// ⚠️ `userErrors` بتاع refundCreate **مفيهوش `code`** (إضافته = الاستعلام كله بيترفض) — الأخطاء بتتعرف بنص الرسالة:
+//    MISMATCH = «different request payload» · «Order is temporarily unavailable to be modified.» = طلب تاني شغّال على نفس الأوردر (مش فشل نهائي).
+const REFUND_KEY_MISMATCH_RE = /different request payload/i;
+const REFUND_ORDER_BUSY_RE   = /temporarily unavailable to be modified/i;
+const REFUND_BUSY_RECHECK_MS = [1500, 3000];   // قراءات order.refunds بعد «الأوردر مشغول» (مش إعادة للميوتيشن)
+const REFUND_CONCURRENT_WINDOW_MS = 120 * 1000;   // «الأوردر مشغول»: استرداد مطابق اتعمل في الدقيقتين دول = الطلب الموازي
+// replay = شوبيفاي رجّعت الـ refund الأصلي لمفتاح اتستخدم قبل كده (من غير استرداد جديد) — أي refund راجع `createdAt` بتاعه
+// أقدم من بداية النداء بأكتر من ~١٠ ث (هامش فرق الساعة + دقة الثانية) = replay. (كانت ١٢٠ ث — replay بعد دقيقة كان بيعدّي كاسترداد جديد)
+const REFUND_REPLAY_SKEW_MS = 10 * 1000;
+
+const refundAllocSig = (saleTransactions, amount) =>
+  allocateRefundTransactions(saleTransactions || [], parseFloat(amount)).alloc.map(a => `${String(a.parentId).split('/').pop()}=${a.amount}`).join(',');
+
+// مفتاح الاسترداد اليدوي — requestId من الواجهة (UUID لكل ضغطة) لو موجود وصالح، وإلا الاحتياطي المشتق من المدخلات
+function manualRefundKey(numericOrderId, requestId, amount, saleTransactions) {
+  const rid = String(requestId ?? '').trim();
+  if (/^[A-Za-z0-9-]{8,80}$/.test(rid)) return `cod-refund:${numericOrderId}:req:${rid}`;
+  return `cod-refund:${numericOrderId}:${parseFloat(amount).toFixed(2)}:${refundAllocSig(saleTransactions, amount)}`;
+}
+
+// «الأوردر مشغول»: نقرا order.refunds ونقارن بالمبلغ (+ الملاحظة + حداثة الإنشاء) قبل أي حكم — طلب متوازي بنفس العملية ممكن يكون هو اللي نجح
+async function findConcurrentRefund(token, env, orderId, totalAmount, note, sinceMs) {
+  const q = `query refundRecheck($id: ID!) { order(id: $id) { refunds { id createdAt note totalRefundedSet { shopMoney { amount } } } } }`;
+  for (const wait of REFUND_BUSY_RECHECK_MS) {
+    await sleep(wait);
+    const data = await shopifyGQL(env, token, q, { id: orderId }, 'refundRecheck');
+    const hit  = (data?.data?.order?.refunds || []).find(rf =>
+      Math.abs((parseFloat(rf?.totalRefundedSet?.shopMoney?.amount) || 0) - totalAmount) <= 0.005 &&
+      String(rf?.note || '') === String(note || '') &&
+      Date.parse(rf?.createdAt || '') >= sinceMs);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function createRefund(token, env, numericOrderId, saleTransactions, amount, currency, note = '', idemKey = '') {
+  // 🔴 مفتاح فاضي = خطأ برمجي عند المنادي — ⛔ ماتولّدش مفتاح بديل هنا (كل محاولة هتبقى عملية جديدة)
+  if (!String(idemKey || '').trim()) throw new Error('createRefund: مفتاح عدم التكرار (idemKey) فاضي — الاسترداد اتوقف من غير أي كتابة');
+  const callStart    = Date.now();
   const orderId      = `gid://shopify/Order/${numericOrderId}`;
   const totalAmount  = parseFloat(amount);
   const { alloc, remaining } = allocateRefundTransactions(saleTransactions || [], totalAmount);
@@ -1883,15 +1940,16 @@ async function createRefund(token, env, numericOrderId, saleTransactions, amount
   }
 
   const mutation = `
-    mutation executeRefund($input: RefundInput!) {
-      refundCreate(input: $input) {
-        refund { id totalRefundedSet { shopMoney { amount currencyCode } } }
+    mutation executeRefund($input: RefundInput!, $k: String!) {
+      refundCreate(input: $input) @idempotent(key: $k) {
+        refund { id createdAt totalRefundedSet { shopMoney { amount currencyCode } } }
         userErrors { field message }
       }
     }
   `;
 
   const variables = {
+    k: String(idemKey),   // نفس القيمة في كل محاولة جوّه shopifyGQL
     input: {
       orderId, currency,
       allowOverRefunding: false,
@@ -1907,12 +1965,62 @@ async function createRefund(token, env, numericOrderId, saleTransactions, amount
   const data    = await shopifyGQL(env, token, mutation, variables, 'refundCreate');
   const payload = data?.data?.refundCreate;
 
-  if (payload?.userErrors?.length > 0)
-    return { success: false, error: payload.userErrors.map(e => e.message).join(', ') };
-  if (payload?.refund?.id)
-    return { success: true, refundId: payload.refund.id, amount: payload.refund.totalRefundedSet?.shopMoney?.amount };
+  if (payload?.userErrors?.length > 0) {
+    const msg = payload.userErrors.map(e => e.message).join(', ');
+    // MISMATCH: نفس المفتاح اتبعت قبل كده (آخر ٢٤ ساعة) بمدخلات مختلفة — غالبًا الاسترداد اتعمل فعلًا بمبلغ/توزيع تاني
+    if (payload.userErrors.some(e => REFUND_KEY_MISMATCH_RE.test(String(e?.message || ''))))
+      return { success: false, uncertain: true, idempotencyMismatch: true,
+        error: `مفتاح عدم التكرار ده اتستخدم قبل كده لاسترداد بمدخلات مختلفة على نفس الأوردر — غالبًا فيه استرداد اتعمل قبل كده. راجع استردادات الأوردر على شوبيفاي قبل أي إعادة (${msg})` };
+    // «Order is temporarily unavailable to be modified.» = طلب تاني على نفس الأوردر شغّال دلوقتي — مش فشل نهائي: نقرا order.refunds الأول
+    if (payload.userErrors.some(e => REFUND_ORDER_BUSY_RE.test(String(e?.message || '')))) {
+      let hit = null, readErr = null;
+      try { hit = await findConcurrentRefund(token, env, orderId, totalAmount, note, callStart - REFUND_CONCURRENT_WINDOW_MS); }
+      catch (e) { readErr = e.message; }
+      // لقينا استرداد مطابق = الطلب التاني (ضغطة مزدوجة/إعادة متوازية) هو اللي نفّذ — وهو اللي بيكتب صف السجل بتاعه.
+      // ⛔ مش `success` هنا عشان المنادي مايكتبش صف D1 تاني (الخزنة كانت هتعدّه مرتين)
+      if (hit) return { success: false, uncertain: true, concurrentDone: true, refundId: hit.id,
+        error: `الاسترداد اتعمل فعلًا على شوبيفاي من طلب تاني متوازي على نفس الأوردر (${hit.id} · ${totalAmount.toFixed(2)} ج) — الطلب ده ما كتبش حاجة. حدّث وراجع السجل قبل أي إعادة` };
+      return { success: false, uncertain: true, orderBusy: true,
+        error: `الأوردر كان مشغول بطلب تاني على شوبيفاي («${msg}») و${readErr ? `قراءة استردادات الأوردر فشلت (${readErr})` : `مفيش استرداد بنفس المبلغ (${totalAmount.toFixed(2)}) ظهر بعد الانتظار`} — ده مش فشل نهائي: راجع استردادات الأوردر على شوبيفاي قبل أي إعادة` };
+    }
+    return { success: false, error: msg };
+  }
+  if (payload?.refund?.id) {
+    // replay: نفس المفتاح اتنفّذ قبل النداء ده (شوبيفاي رجّعت الـ refund القديم من غير ما تعمل جديد)
+    const createdMs = Date.parse(payload.refund.createdAt || '');
+    const replayed  = Number.isFinite(createdMs) && createdMs < callStart - REFUND_REPLAY_SKEW_MS;
+    return { success: true, refundId: payload.refund.id, amount: payload.refund.totalRefundedSet?.shopMoney?.amount, replayed };
+  }
   return { success: false, error: 'No refund returned from Shopify' };
 }
+
+// 🔴 2026-10 — حارس الصف المكرر بعد `createRefund` الناجح (كل المنادين: يدوي · bostaPay · bostaPayS1 · bostaPartialPay):
+//    replay (أو طلب موازي بنفس المفتاح) بيرجّع **نفس** الـ refund → لو صف `refund` بنفس الـ id متسجّل قبل كده في D1 ما نكتبش صف
+//    تاني (الخزنة كانت هتعدّ الاسترداد مرتين). الصفوف الجديدة بتشيل `extra.refundId`؛ والمطابقة بتقرا كمان الحقول الأقدم
+//    (`shopifyRefundId` بتاع bostaPayS1 · `partialRefund.shopifyRefundId` بتاع الجزئي) — بالرقم العددي.
+//    extra بيتقرا في JS (`json_extract` بترمي على JSON باظ وصفوف الأداة القديمة ممكن يكون فيها واحد).
+async function findRefundLogRow(db, orderId, refundId) {
+  const tail = String(refundId || '').split('/').pop();
+  if (!tail) return null;
+  const { results } = await db.prepare(
+    `SELECT id, timestamp, extra FROM logs WHERE tool = ? AND order_id = ? AND type = 'refund'`
+  ).bind(TOOL_NAME, String(orderId)).all();
+  for (const row of results || []) {
+    let e = null; try { e = JSON.parse(row.extra || '{}'); } catch { e = null; }
+    if (!e) continue;
+    const ids = [e.refundId, e.shopifyRefundId, e.partialRefund?.shopifyRefundId].filter(Boolean).map(x => String(x).split('/').pop());
+    if (ids.includes(tail)) return { id: row.id, at: row.timestamp };
+  }
+  return null;
+}
+// { row } = الصف موجود (ماتكتبش) · { row: null } = اكتب مرة واحدة · { error } = replay والقراءة فشلت (ماتكتبش — الإعادة آمنة: نفس المفتاح = نفس الـ refund)
+// قراءة فاشلة على refund **جديد** (مش replay) ما بتوقفش الكتابة — الاسترداد اتعمل دلوقتي ولازم يتسجّل.
+async function refundLogDedupe(db, orderId, rf) {
+  try { return { row: await findRefundLogRow(db, orderId, rf.refundId) }; }
+  catch (e) { return rf.replayed ? { error: e.message } : { row: null }; }
+}
+const refundAlreadyLoggedMsg = (rf, row) => `شوبيفاي رجّعت استرداد موجود قبل كده بنفس المفتاح (${rf.refundId}) وصفه متسجّل في السجل (#${row.id}${row.at ? ` · ${row.at}` : ''}) — مفيش استرداد جديد ولا صف جديد اتكتب`;
+const refundDedupeErrMsg = (rf, err) => `شوبيفاي رجّعت استرداد موجود قبل كده بنفس المفتاح (${rf.refundId}) — مفيش استرداد جديد، وقراءة السجل للتأكد إن صفه متسجّل فشلت (${err}) فمفيش صف اتكتب. أعد المحاولة (آمنة: نفس المفتاح = نفس الاسترداد)`;
 
 // ══════════════════════════════════════════════════════
 // §BOSTA — تحصيل بوسطة من ملف «Cash Cycles» (v3.11.0 · 04-11-2026)
@@ -2050,6 +2158,8 @@ function courierBalance(node, label) {
 // ── 🆕 v3.23.0 — «سبب» الاسترداد على شوبيفاي (Refund reason) — مفتاح عدم التكرار لاسترداد الـ CRP: `Bosta <النوع> <التتبع>` (نفس نافذة الفحص وملف الـ Cash-out) ──
 const BOSTA_ORDER_TYPE_LABEL = { CUSTOMER_RETURN_PICKUP: 'Customer Return Pickup', EXCHANGE: 'Exchange', SEND: 'Send', RETURN_TO_ORIGIN: 'Return to Origin', RTO: 'Return to Origin' };
 const bostaRefundNote = (typeLabel, tn) => `Bosta ${typeLabel} ${tn}`;
+// 🔴 2026-10 — مفتاح @idempotent لاسترداد بوسطة (نفس مدخلات bostaRefundNote + الأوردر) — ⛔ ممنوع وقت أو عشوائي جوّه المفتاح
+const bostaRefundKey  = (orderId, tn, typeLabel) => `bosta-refund:${orderId}:${tn}:${typeLabel}`;
 const bostaOrderTypeLabel = t => BOSTA_ORDER_TYPE_LABEL[String(t || '').toUpperCase().replace(/[\s-]+/g, '_')] || String(t || 'Order');
 
 function bostaCheckCtx(ctx) {
@@ -2604,6 +2714,7 @@ const PARTIAL_S2_OK         = new Set(['Shipped', 'In-Return', 'Returned']);   /
 const PARTIAL_LIST_CHUNK    = 25;                           // أوردر/نداء (من غير transactions — سقف تكلفة شوبيفاي)
 const PARTIAL_LIST_MAX      = 100;
 const partialNote = tn => `${BOSTA_PARTIAL_NOTE_PREFIX}${tn}`;     // مفتاح عدم التكرار على شوبيفاي
+const bostaPartialKey = (orderId, tn, amountP) => `bosta-partial:${orderId}:${tn}:${amountP}`;   // 🔴 2026-10 — مفتاح @idempotent (المبلغ بالقروش جوّه المفتاح)
 
 const Q_PARTIAL_LIST = `query partialList($ids: [ID!]!) {
   nodes(ids: $ids) { ... on Order {
@@ -3063,7 +3174,7 @@ export default {
 
       // ── ACTION: refund ────────────────────────────────────────────
       if (action === 'refund') {
-        const { refundAmount, saleTransactions, currency, employee, orderName, batchId, sessionMeta, orderMeta, feeOnly } = bodyData;
+        const { refundAmount, saleTransactions, currency, employee, orderName, batchId, sessionMeta, orderMeta, feeOnly, requestId } = bodyData;
 
         // 🆕 v3.32.0 — حارس الشحن الإضافي (نفس `pay`) — قبل أي كتابة، حتى على مسار «أجر مشوار فقط»
         const xsErrRef = extraShippingGuard(sessionMeta, numericId);
@@ -3127,18 +3238,27 @@ export default {
         if (fsRef.block) return json({ success: false, status: 'error', blocked: true, error: fsRef.block, actions: [] }, 200, request);
 
         const actions      = [];
-        const refundResult = await createRefund(token, env, numericId, saleTransactions, parsedAmount.toFixed(2), currency || 'EGP');
+        // 🔴 2026-10 — مفتاح عدم التكرار بيتولّد هنا مرة واحدة (requestId الضغطة لو الواجهة بعتته، وإلا الاحتياطي من الأوردر + المبلغ + التوزيع)
+        const refundKey    = manualRefundKey(numericId, requestId, parsedAmount.toFixed(2), saleTransactions);
+        const refundResult = await createRefund(token, env, numericId, saleTransactions, parsedAmount.toFixed(2), currency || 'EGP', '', refundKey);
 
         if (refundResult.success) {
           actions.push(`استرداد ${parsedAmount.toFixed(2)} ج على شوبيفاي`);
+          // replay = شوبيفاي رجّعت استرداد قديم بنفس المفتاح (نفس الأوردر + المبلغ + التوزيع خلال ٢٤ ساعة) — مفيش استرداد جديد اتعمل
+          if (refundResult.replayed) actions.push(`⚠ شوبيفاي رجّعت استرداد موجود قبل كده بنفس المبلغ (${refundResult.refundId}) — مفيش استرداد جديد اتعمل. لو المقصود استرداد تاني بنفس المبلغ على نفس الأوردر، راجع الأوردر على شوبيفاي`);
+          // 🔴 2026-10 — نفس الـ refund متسجّل قبل كده في D1 ← مفيش صف تاني (الخزنة كانت هتعدّه مرتين)
+          const dup = await refundLogDedupe(env.DB, numericId, refundResult);
+          if (dup.error) return json({ success: false, status: 'error', uncertain: true, replayed: !!refundResult.replayed, refundId: refundResult.refundId, error: refundDedupeErrMsg(refundResult, dup.error), actions }, 200, request);
+          if (dup.row) return json({ success: true, status: 'warning', warning: refundAlreadyLoggedMsg(refundResult, dup.row), alreadyLogged: true, logged: true, logError: null, actions, orderId: numericId, refundId: refundResult.refundId, amount: parsedAmount.toFixed(2), replayed: !!refundResult.replayed }, 200, request);
           if (fsRef.info) actions.push(freeShippingActionNote(fsRef.info));
           const { logged, logError } = await safeWriteLog(env.DB, {
             tool: TOOL_NAME, type: 'refund', employee: employee || null,
             orderId: numericId, orderName: orderName || null,
             valueAfter: parsedAmount, notes: null,
-            extra: buildPayExtra({ batchId, sessionMeta, orderMeta: fsRef.orderMeta, courier: sessionMeta?.courier, isRefund: true, refundAmount: parsedAmount, result: 'success', actions, freeShipping: fsRef.info }),
+            extra: { ...buildPayExtra({ batchId, sessionMeta, orderMeta: fsRef.orderMeta, courier: sessionMeta?.courier, isRefund: true, refundAmount: parsedAmount, result: 'success', actions, freeShipping: fsRef.info }), refundId: refundResult.refundId },
           });
-          return json({ success: true, status: 'success', actions, logged, logError, orderId: numericId, refundId: refundResult.refundId, amount: parsedAmount.toFixed(2) }, 200, request);
+          const refundWarning = refundResult.replayed ? 'شوبيفاي رجّعت استرداد قديم بنفس المفتاح (نفس الأوردر والمبلغ خلال ٢٤ ساعة) — مفيش استرداد جديد اتعمل، والصف اتسجّل. راجع الأوردر والسجل قبل أي إعادة' : null;
+          return json({ success: true, status: refundWarning ? 'warning' : 'success', warning: refundWarning, actions, logged, logError, orderId: numericId, refundId: refundResult.refundId, amount: parsedAmount.toFixed(2), replayed: !!refundResult.replayed }, 200, request);
         }
         return json({ success: false, status: 'error', error: refundResult.error, actions }, 200, request);
       }
@@ -3535,6 +3655,7 @@ export default {
         }
 
         const n = r._n, gross = n.cod + n.online, actions = [];
+        let bostaRefundId = null;   // 🔴 2026-10 — بيتحفظ في extra.refundId (حارس الصف المكرر)
 
         // 🔴 v3.12.0 — S1 اتحصّل بالتسجيل المسبق: تسجيل في D1 بس (صفر كتابة على شوبيفاي) + مسح مفتاح KV بعد نجاح السجل
         if (r.kind === 'prereg_s1') {
@@ -3560,9 +3681,15 @@ export default {
           if (!tx.success) return json({ success: false, status: 'error', error: tx.error, actions }, 200, request);
           actions.push(`تحصيل ${bostaFmt(gross)} ج على شوبيفاي (بوسطة ${ctx.cashOutId})`);
         } else if (r.kind === 'refund') {
-          const rf = await createRefund(token, env, r.orderId, r._sale, bostaFmt(-gross), 'EGP', bostaRefundNote(bostaOrderTypeLabel(n.orderType), n.tracking));   // 🆕 v3.23.0 — سبب الاسترداد (كان فاضي «No reason provided»)
+          const rf = await createRefund(token, env, r.orderId, r._sale, bostaFmt(-gross), 'EGP', bostaRefundNote(bostaOrderTypeLabel(n.orderType), n.tracking),   // 🆕 v3.23.0 — سبب الاسترداد (كان فاضي «No reason provided»)
+            bostaRefundKey(r.orderId, n.tracking, bostaOrderTypeLabel(n.orderType)));   // 🔴 2026-10 — @idempotent: الأوردر + التتبع + النوع (صفر وقت/عشوائي)
           if (!rf.success) return json({ success: false, status: 'error', error: rf.error, actions }, 200, request);
           actions.push(`استرداد ${bostaFmt(-gross)} ج على شوبيفاي (بوسطة ${ctx.cashOutId})`);
+          // 🔴 2026-10 — replay/طلب موازي بنفس المفتاح: نفس الـ refund متسجّل قبل كده ← مفيش صف تاني
+          const dup = await refundLogDedupe(env.DB, r.orderId, rf);
+          if (dup.error) return json({ success: false, status: 'error', uncertain: true, refundId: rf.refundId, error: refundDedupeErrMsg(rf, dup.error), actions }, 200, request);
+          if (dup.row) return json({ success: true, status: 'already', alreadyRegistered: true, alreadyLogged: true, actions: [...actions, refundAlreadyLoggedMsg(rf, dup.row)], logged: true, orderId: r.orderId, refundId: rf.refundId }, 200, request);
+          bostaRefundId = rf.refundId;
         } else {
           actions.push('بدون تحصيل على شوبيفاي — الصف اتسجّل لرسوم/خصم بوسطة (Net Value)');
         }
@@ -3573,7 +3700,7 @@ export default {
           orderId: r.orderId, orderName: r.orderName,
           valueAfter: Math.abs(gross) / 100,
           notes: (r.kind === 'refund' ? 'استرداد بوسطة' : r.kind === 'none' ? 'بوسطة — بدون تحصيل' : 'تحصيل بوسطة') + ` — ${ctx.cashOutId}`,
-          extra: buildBostaExtra({ n, r, ctx, result: 'success', actions }),
+          extra: buildBostaExtra({ n, r, ctx, result: 'success', actions, extend: bostaRefundId ? { refundId: bostaRefundId } : null }),
         });
         return json({ success: true, status: 'success', actions, logged, logError, orderId: r.orderId, kind: r.kind, amount: bostaFmt(Math.abs(gross)) }, 200, request);
       }
@@ -3734,11 +3861,16 @@ export default {
           const tokenR = await getAccessToken(env);
           if (!tokenR) return json({ success: false, status: 'error', error: 'Failed to get Shopify access token', actions: [] }, 200, request);
           const saleTx = (e._sales || []).map(t => ({ id: `gid://shopify/OrderTransaction/${t.id}`, amount: t.p / 100 }));
-          const rf = await createRefund(tokenR, env, e.orderId, saleTx, bostaFmt(rAmountP), 'EGP', bostaRefundNote(c.typeLabel, tn));
-          if (!rf.success) return json({ success: false, status: 'error', error: `شوبيفاي رفضت الاسترداد: ${rf.error} — مفيش حاجة اتكتبت (لا شوبيفاي ولا السجل)`, actions: [] }, 200, request);
+          const rf = await createRefund(tokenR, env, e.orderId, saleTx, bostaFmt(rAmountP), 'EGP', bostaRefundNote(c.typeLabel, tn), bostaRefundKey(e.orderId, tn, c.typeLabel));   // 🔴 2026-10 — نفس مفتاح bostaPay للشحنة
+          if (!rf.success) return json({ success: false, status: 'error', error: rf.uncertain ? rf.error : `شوبيفاي رفضت الاسترداد: ${rf.error} — مفيش حاجة اتكتبت (لا شوبيفاي ولا السجل)`, actions: [] }, 200, request);   // uncertain (2026-10): مشغول/متوازي/MISMATCH — الرسالة بتشرح بنفسها
+          // 🔴 2026-10 — replay/طلب موازي بنفس المفتاح: نفس الـ refund متسجّل قبل كده ← مفيش صف تاني
+          const dup = await refundLogDedupe(env.DB, e.orderId, rf);
+          if (dup.error) return json({ success: false, status: 'error', uncertain: true, refundId: rf.refundId, error: refundDedupeErrMsg(rf, dup.error), actions: [] }, 200, request);
+          if (dup.row) return json({ success: true, status: 'warning', warning: refundAlreadyLoggedMsg(rf, dup.row), alreadyLogged: true, actions: [refundAlreadyLoggedMsg(rf, dup.row)], logged: true, orderId: e.orderId, kind: r.kind, leg: c.leg, amount: bostaFmt(Math.abs(p.gross)), net: c.net,
+            refund: { created: false, state: 'exists', id: rf.refundId } }, 200, request);
           rfInfo = { id: rf.refundId, amount: bostaFmt(rAmountP), owedAfter: bostaFmt(Math.max(0, c._r.owed - rAmountP)) };
           actions.push(`شوبيفاي: اتعمل استرداد ${rfInfo.amount} ج (${rf.refundId}) — المستحق قبل ${rp.owed} · بعد ${rfInfo.owedAfter}`);
-          Object.assign(extend, { shopifyRefundCreated: true, shopifyRefundId: rf.refundId, shopifyRefundAmount: rfInfo.amount, shopifyOwedBefore: rp.owed, shopifyOwedAfter: rfInfo.owedAfter, refundReason: rReason });
+          Object.assign(extend, { shopifyRefundCreated: true, shopifyRefundId: rf.refundId, refundId: rf.refundId, shopifyRefundAmount: rfInfo.amount, shopifyOwedBefore: rp.owed, shopifyOwedAfter: rfInfo.owedAfter, refundReason: rReason });
         }
         const { logged, logError } = await safeWriteLog(env.DB, {
           tool: TOOL_NAME, type: p.gross < 0 ? 'refund' : 'payment', employee, orderId: e.orderId, orderName: e.orderName, valueAfter: Math.abs(p.gross) / 100,
@@ -3828,8 +3960,14 @@ export default {
         let rf = null;
         if (sh.state === 'ready') {
           const saleTx = P.sales.map(t => ({ id: `gid://shopify/OrderTransaction/${t.id}`, amount: t.p / 100 }));
-          const r = await createRefund(ev.token, env, sh.orderId, saleTx, bostaFmt(amountP), 'EGP', `${partialNote(tn)} — remainder above the Bosta cash cap (${bostaFmt(BOSTA_CASH_REFUND_CAP)} EGP) · transferred by ${collectorName}`);   // 🆕 v3.23.0 — سبب أوضح؛ البادئة + التتبع (مفتاح عدم التكرار) زي ما هم
-          if (!r.success) return fail({ error: `شوبيفاي رفضت الاسترداد: ${r.error} — مفيش حاجة اتكتبت (لا شوبيفاي ولا السجل)` });
+          const r = await createRefund(ev.token, env, sh.orderId, saleTx, bostaFmt(amountP), 'EGP', `${partialNote(tn)} — remainder above the Bosta cash cap (${bostaFmt(BOSTA_CASH_REFUND_CAP)} EGP) · transferred by ${collectorName}`,   // 🆕 v3.23.0 — سبب أوضح؛ البادئة + التتبع (مفتاح عدم التكرار) زي ما هم
+            bostaPartialKey(sh.orderId, tn, amountP));   // 🔴 2026-10 — @idempotent: الأوردر + التتبع + المبلغ بالقروش
+          if (!r.success) return fail({ error: r.uncertain ? r.error : `شوبيفاي رفضت الاسترداد: ${r.error} — مفيش حاجة اتكتبت (لا شوبيفاي ولا السجل)` });   // uncertain (2026-10): مشغول/متوازي/MISMATCH
+          // 🔴 2026-10 — replay/طلب موازي بنفس المفتاح: نفس الـ refund متسجّل قبل كده ← مفيش صف تاني
+          const dup = await refundLogDedupe(env.DB, sh.orderId, r);
+          if (dup.error) return fail({ uncertain: true, refundId: r.refundId, error: refundDedupeErrMsg(r, dup.error) });
+          if (dup.row) return json({ success: true, status: 'warning', warning: refundAlreadyLoggedMsg(r, dup.row), alreadyLogged: true, actions: [refundAlreadyLoggedMsg(r, dup.row)], logged: true, orderId: sh.orderId, amount: bostaFmt(amountP), courier: collectorName,
+            refund: { created: false, id: r.refundId, amount: bostaFmt(amountP) } }, 200, request);
           rf = { id: r.refundId, amount: bostaFmt(amountP) };
           actions.push(`شوبيفاي: اتعمل استرداد ${rf.amount} ج (${r.refundId}) — الباقي بعد حد بوسطة (${sh.bostaCap}) · المستحق قبل ${sh.owed}`);
         } else {
@@ -3848,6 +3986,7 @@ export default {
             courier: collectorName, isRefund: true, refundAmount: net, result: 'success', actions,
           }),
           source: BOSTA_PARTIAL_SOURCE, trackingNumber: tn, slot: 'S2', legOrigin: 'bosta_partial',
+          ...(sh.state === 'ready' && rf.id ? { refundId: rf.id } : {}),   // 🔴 2026-10 — حارس الصف المكرر (استرداد اتعمل من النداء ده)
           partialRefund: {
             bostaCap: sh.bostaCap, bostaPartRegistered: sh.bostaRegistered, remainder: net, owedBefore: sh.owed, codRemainderRecorded: sh.codRemainder,
             jobKind: sh.kind, manualAdded: !!sh.manual, s1: sh.s1, s2: sh.s2, reason: rReason, collector: collectorName,
