@@ -686,7 +686,7 @@ git show 505f84b:3.0.html
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | v4.6.1 |
-| ecommoda-html-builder | v6.6.0 |
+| ecommoda-html-builder | v10.7.0 — الواجهة في ريبو `Delivery-COD-Operations-Center` (28-12-2026 · الهب v2.39.0) **ماعدا محرّك الجدول `EcoTable`**: الجداول الخمسة لسه مكتوبة بالإيد (مانع مكتوب في «تمريرة v2.39.0» هناك) |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج API Version فقط — `@idempotent` على `refundCreate` + الإصدار؛ باقي البنود ماتراجعتش) |
 
