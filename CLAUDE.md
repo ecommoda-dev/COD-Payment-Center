@@ -68,6 +68,17 @@
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
 
+## 🧰 Worker v3.37.0 — مواءمة مع `ecommoda-worker-builder` v4.6.1 (28-12-2026)
+
+- ⛔ **صفر تغيير في أي مسار تحصيل/استرداد** (`createRefund` · `createTransaction` · المفاتيح · حارس الصف المكرر · `GQL_RETRY_DELAYS_MS`) — التعديلات على الدوال المشتركة والسجل والتشخيص بس.
+- 🛡️ حارس `WORKER_SECRET` الغايب قبل فحص الـ Bearer (Step 8) — سر غايب/فاضي = `500` `{ ok:false, step:'env' }` بدل ما `"Bearer undefined"` يعدّي.
+- 🔁 `getAccessToken`: إعادة محاولة (`OAUTH_MAX_ATTEMPTS = 3` · backoff 400/700ms × المحاولة) على فشل الشبكة و`429`/`5xx` بس — `4xx` فشل فوري زي ما كان. نفس العقد (`access_token || null`) ونفس رسايل الخطأ. نداء التوكن **قبل** أي ميوتيشن.
+- 📏 `shopifyGQL` بتلتقط `extensions.cost` (`throttleStatus` + `actualQueryCost`) — للقياس بس، صفر أثر على الرد. والـ URL من ثابت `SHOPIFY_API_VERSION` واحد مع `diag`. ⚠️ REST `createTransaction` لسه مكتوب فيه `2026-10` حرفيًا (مسار دفع — ما اتلمسش)؛ أي ترقية إصدار جاية تعدّل الاتنين.
+- 🩺 `?action=diag`: سطر «تطبيق شوبيفاي (Custom App)» + «شوبيفاي API version» (المطلوب · الفعلي من هيدر `X-Shopify-API-Version`) + سطرين **معلومة** من غير `ok` (`throttleStatus` · `actualQueryCost`) — والـ `ok` العام بقى `ok !== false`. شكل `checks` (مصفوفة `{label, ok, detail}`) ما اتغيّرش، و`diagRows` في المركز بيعرض سطر من غير `ok` كـ ℹ️.
+- 📋 `get_logs`: `sortBy` (`date`·`time`·`employee`·`orderName`·`result`) و`sortDir` (`asc`/`desc`) اختياريين بقائمة بيضاء — من غيرهم (زي الصفحة دلوقتي) الترتيب `timestamp DESC, id DESC` (نفس القديم + كاسر تعادل). `limit`/`offset` بحراسة `Number.isFinite` + clamp (افتراضي ١٠٠ · سقف ١٠٠ · offset ≥ ٠). `get_logs_export` ما اتغيّرش.
+- 🧪 `check-log-values.mjs` → v3.2 · الفحوصات كلها عدّت (بندا النسخة في `bosta-cash-cycle-check.mjs` و`order-kind-check.mjs` اتحدّثوا لـ`v3.37.0`). `codPayment.min` مش محتاج يترفع (مفيش عقد جديد الصفحة معتمدة عليه).
+- ⚠️ ما اتجرّبش على شوبيفاي ولا D1 حقيقيين — بعد النشر: `?action=diag` من المركز (السطرين الجداد + ℹ️) وصفحة سجل واحدة.
+
 ## 🔁 Worker v3.36.0 — Shopify Admin API 2026-01 → 2026-10 + `@idempotent` على `refundCreate` (27-12-2026)
 
 - 🔴 **`refundCreate` بقى بـ `@idempotent(key: $k)`** (`createRefund`) — إلزامي من 2026-04: من غيره `BAD_REQUEST` top-level ومفيش استرداد (و2026-01 بيتنقل لوحده لـ 2026-04 بعد 16-01-2027). الـ directive مقبول على 2026-01 — commit الإصلاح (`fix(2026-10)`) منفصل عن commit الإصدار عشان يتختبر الأول.
@@ -503,8 +514,8 @@
 | `action` | الطريقة | بيعمل إيه |
 |---|---|---|
 | `check_employee` · `register_pin` · `verify_employee` · `get_employees` · `log_logout` | GET | Login / الموظفين |
-| `get_logs` · `get_logs_count` · `get_logs_export` | GET | السجل (فلاتر courier · type · dateFrom/dateTo) |
-| `diag` · `get_config` | GET | تشخيص الـ bindings والمتغيرات الملغاة والـ access scopes |
+| `get_logs` · `get_logs_count` · `get_logs_export` | GET | السجل (فلاتر courier · type · dateFrom/dateTo) · `get_logs` بياخد `sortBy`/`sortDir` اختياريين (v3.37.0 — قائمة بيضاء، الافتراضي `timestamp DESC, id DESC`) |
+| `diag` · `get_config` | GET | تشخيص الـ bindings والمتغيرات الملغاة والـ access scopes · (v3.37.0) اسم الـ Custom App والـ API version المطلوب/الفعلي + `throttleStatus`/`actualQueryCost` كمعلومة |
 | `audit_pending` | GET | ⚠️ **مؤقت** — جرد `PRE_REG_KV`. مايتشالش قبل ما بند 14 يتقفل (تحت) |
 | `preview` · `resolveByName` | POST | بحث/عرض الأوردر قبل التحصيل |
 | `pay` · `refund` | POST | التحصيل والاسترداد الفعلي. بياخدوا `orderMeta.paymentSplit` (حصة الأوردر من طرق الدفع) و`sessionMeta.batchExpected` — الاتنين بيتكتبوا في `extra` |
@@ -674,12 +685,12 @@ git show 505f84b:3.0.html
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v3.7.0 |
+| ecommoda-worker-builder | v4.6.1 |
 | ecommoda-html-builder | v6.6.0 |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج API Version فقط — `@idempotent` على `refundCreate` + الإصدار؛ باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 27-12-2026 (`index.js` v3.36.0 — Shopify Admin API 2026-10 + `@idempotent` بس) ·
+آخر مطابقة: 28-12-2026 (`index.js` v3.37.0 — worker-builder v4.6.1 بس) · 27-12-2026 (`index.js` v3.36.0 — Shopify Admin API 2026-10 + `@idempotent` بس) ·
 السابقة: 04-11-2026 (`index.js` v3.10.1 — تعليق عقد القراءة + `check-log-values.mjs`) — والواجهة اتنقلت لريبو المركز (14-11-2026).
 🔴 **معلّقة من 16-09-2026 — تدوير `WORKER_SECRET` لمجموعة `delivery_cod_ops`**
 (قرار الدمج تحت مركز الشحن والتحصيل · القسم 🔴 فوق). من غيره `COD-Payment-Center.html`
@@ -771,3 +782,5 @@ git show 505f84b:3.0.html
 آخر تحديث: 09-12-2026 — **Worker v3.35.0: شبكة أمان التسجيل المسبق مبنية على شوبيفاي (المبلغ المسجّل مسبقًا > المدفوع الصافي بعد تسليم جزئي) · #69516** — الشرح في قسم v3.35.0.
 
 آخر تحديث: 27-12-2026 — **Worker v3.36.0: Shopify Admin API 2026-01 → 2026-10 + `@idempotent(key:)` على `refundCreate` بمفتاح ثابت لكل منادي** — الشرح في قسم v3.36.0.
+
+آخر تحديث: 28-12-2026 — **Worker v3.37.0: worker-builder v4.6.1 — حارس السر · retry على OAuth · `queryCost` وسطور الـ Custom App/API version في `diag` · ترتيب `get_logs` server-side + حراسة `parseInt` · التشيك v3.2 — صفر تغيير في مسارات التحصيل/الاسترداد** — الشرح في قسم v3.37.0.
