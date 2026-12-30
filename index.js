@@ -1,6 +1,11 @@
 /**
- * cod-payment-center-worker  (v3.37.0)
+ * cod-payment-center-worker  (v3.37.1)
  * skills: worker-builder v4.6.1 (28-12-2026) · constants v6.5.0(§1 API Version فقط — باقي البنود ماتراجعتش) · graphql-helper v3.4.0(§1B-ب/ج API Version فقط — باقي البنود ماتراجعتش) · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 27-12-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.37.1 — نص رسالة منع التسجيل المسبق (30-12-2026 · #68362) — ⛔ صفر تغيير في المنطق:
+ *   رسالة `checkPreRegVsNetPayment` كانت بتقول «شغّل التسليم الجزئي تاني» وده مش قابل للتنفيذ. بقت بتقول: ماتحصّلش،
+ *   وصحّح `preReg:<id>` يدويًا بعد التأكد من المبلغ اللي المندوب حصّله.
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.37.0 — مواءمة مع ecommoda-worker-builder v4.6.1 (28-12-2026) — ⛔ صفر تغيير في أي مسار تحصيل/استرداد:
@@ -523,7 +528,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.37.0';
+const WORKER_VERSION = 'v3.37.1';
 
 // ecommoda-constants §1 · مصدر واحد لـ shopifyGQL ولـ diag (worker-builder ⑨).
 // ⚠️ REST `createTransaction` لسه مكتوب فيه 2026-10 حرفيًا (مسار دفع — ما اتلمسش في v3.37.0)؛ أي ترقية إصدار تعدّل الاتنين.
@@ -1031,6 +1036,8 @@ async function checkPartialDeliveryMismatch(env, numericId, pending) {
 //    (أي نتيجة — حتى `error`) **و** مبلغ التسجيل المسبق أكبر من المدفوع الصافي الفعلي ← منع بسبب مكتوب.
 // ⛔ **مقصود إنه ضيّق:** مفيش صف تسليم جزئي = مفيش فحص (استرداد خدمة عملاء بعد التسجيل ممكن يكون شرعي في دورة S2، فمنع عام كان هيطلّع إنذارات كاذبة).
 // قراءة بس · فشله (D1/شوبيفاي) ما يوقّفش preview/pay — نفس تساهل الفحص الأصلي.
+// ⚠️ v3.37.1 — الرسالة **ما بتنصحش** بإعادة «التسليم الجزئي» (#68362): صفحته بتقفل القطعة المحذوفة، والـ Worker بتاعه
+//    بيرفض أي أوردر مش Shipped/In-Return قبل ما يوصل لمسار الإصلاح. الحل الوحيد من هنا: تصحيح المفتاح يدويًا.
 async function checkPreRegVsNetPayment(env, numericId, pending) {
   const amount = parseFloat(pending?.amount);
   if (!Number.isFinite(amount)) return null;
@@ -1048,7 +1055,8 @@ async function checkPreRegVsNetPayment(env, numericId, pending) {
     const net = parseFloat(data?.data?.order?.netPaymentSet?.shopMoney?.amount ?? 'NaN');
     if (Number.isFinite(net) && amount > net + 0.01) {
       return `⛔ مبلغ التسجيل المسبق (${amount.toFixed(2)} ج) أكبر من المدفوع الصافي الفعلي على شوبيفاي (${net.toFixed(2)} ج) بعد تسليم جزئي — `
-        + 'الاسترداد اتعمل على شوبيفاي لكن PRE_REG_KV ما اتصحّحش. شغّل «التسليم الجزئي» على الأوردر تاني (بيكمّل الناقص تلقائيًا) أو صحّح المفتاح يدويًا قبل أي تحصيل.';
+        + `الاسترداد اتعمل على شوبيفاي لكن PRE_REG_KV ما اتصحّحش. ماتحصّلش الأوردر: بلّغ المسؤول يصحّح المفتاح preReg:${numericId} يدويًا على كلاودفلير `
+        + '(amount · subtotal · lineItems) بعد التأكد من المبلغ اللي المندوب حصّله. إعادة «التسليم الجزئي» مش هتصلّحه.';
     }
   } catch { /* فحص إضافي بس */ }
   return null;
