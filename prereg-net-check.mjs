@@ -33,6 +33,7 @@ PD_ROWS = 2; PD_SUCCESS_ROWS = [{ result: 'warning', stage: 'lookup', lineItemId
 let d = await preview();
 eq('① preRegBlock بيتحجب', typeof d.preRegBlock, 'string');
 eq('① الرسالة بالمبلغين', [d.preRegBlock?.includes('8075.00'), d.preRegBlock?.includes('5275.00')], [true, true]);
+eq('① الرسالة بتسمّي مفتاح KV وما بتنصحش بإعادة التسليم الجزئي', [d.preRegBlock?.includes('preReg:1'), d.preRegBlock?.includes('شغّل «التسليم الجزئي»')], [true, false]);
 
 // ② بعد تصحيح KV (المبلغ == المدفوع الصافي) ← مفيش منع
 KV_PENDING = pendingKV('5275.00'); d = await preview();

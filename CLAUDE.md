@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.36.0-blue)
+![version](https://img.shields.io/badge/worker-v3.37.1-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.36.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.37.1` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,13 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## ✏️ Worker v3.37.1 — رسالة منع التسجيل المسبق مابقتش بتنصح بإعادة «التسليم الجزئي» (30-12-2026 · #68362)
+
+- 🔴 **الحالة:** تسليم جزئي يوم 08-12 (`partial-delivery-worker` 1.6.0) نفّذ استرداد 1,750 على شوبيفاي ورجّع «فشل» ← `preReg:19188133200194` فضل 5,775 والمدفوع الصافي 4,025. المنع (`checkPreRegVsNetPayment`) اشتغل صح، لكن رسالته قالت «شغّل التسليم الجزئي تاني».
+- ⛔ **النصيحة دي مش قابلة للتنفيذ:** صفحة التسليم الجزئي بتقفل القطعة المحذوفة، والـ Worker بيرفض `S1 = Delivered · S2 = Returned` قبل ما يوصل لـ `repairAlreadyRemoved`. اتصلّح المفتاح يدويًا على KV.
+- ✅ الرسالة الجديدة: ماتحصّلش · صحّح `preReg:<id>` (`amount` · `subtotal` · `lineItems`) يدويًا بعد التأكد من المبلغ اللي المندوب حصّله. **صفر تغيير في المنطق** · `codPayment.min` ما اترفعش (الصفحة بتعرض النص زي ما هو).
+- 🟡 **مفتوح:** مسار الإصلاح في `Partial-Delivery` (`already`) عمليًا مش بيتوصله من الواجهة — لو اتقرر يشتغل، التعديل هناك (الأهلية + زرار في الصفحة).
 
 ## 🧰 Worker v3.37.0 — مواءمة مع `ecommoda-worker-builder` v4.6.1 (28-12-2026)
 
@@ -784,3 +791,5 @@ git show 505f84b:3.0.html
 آخر تحديث: 27-12-2026 — **Worker v3.36.0: Shopify Admin API 2026-01 → 2026-10 + `@idempotent(key:)` على `refundCreate` بمفتاح ثابت لكل منادي** — الشرح في قسم v3.36.0.
 
 آخر تحديث: 28-12-2026 — **Worker v3.37.0: worker-builder v4.6.1 — حارس السر · retry على OAuth · `queryCost` وسطور الـ Custom App/API version في `diag` · ترتيب `get_logs` server-side + حراسة `parseInt` · التشيك v3.2 — صفر تغيير في مسارات التحصيل/الاسترداد** — الشرح في قسم v3.37.0.
+
+آخر تحديث: 30-12-2026 — **Worker v3.37.1: رسالة منع التسجيل المسبق (#68362) — نص بس، صفر تغيير في المنطق** — الشرح في قسم v3.37.1.
