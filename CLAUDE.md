@@ -1,10 +1,10 @@
 # مركز تحصيل الأوردرات COD (`COD-Payment-Center`)
 
-![version](https://img.shields.io/badge/worker-v3.37.1-blue)
+![version](https://img.shields.io/badge/worker-v3.38.0-blue)
 
 **بتعمل إيه:** الموظف بيسجّل تحصيل/استرداد فلوس أوردرات الدفع عند الاستلام لكل مندوب، ويشوف سجل الحركة كامل.
 **مين بيستخدمها:** حسابات · مخزن
-**الإصدار:** Worker `v3.37.1` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
+**الإصدار:** Worker `v3.38.0` — **الريبو ده Worker وبس** (الواجهة في ريبو المركز، ونسختها `v1.89.0` = `TOOL_VERSION` بتاع الهب)
 
 ## 🔴 الريبو ده Worker وبس — الواجهة في `Delivery-COD-Operations-Center` (14-11-2026)
 
@@ -67,6 +67,14 @@
 - `kind: 'sale'` ← مرفوض (`sale is not a valid transaction`).
 - ⚠️ **ما اتجرّبش:** `gateway` = اسم طريقة دفع يدوية **معرّفة** (`Cash on Delivery (COD)` أو طريقة مخصصة من Settings ← Payments ← Manual payment methods) بعد ما الـ pending يخلص. لو اتقبل فهو الطريقة الوحيدة لتغيير الجملة. لو اتعمد في الإنتاج: `Treasury-Ledger` (`CASH_GATEWAY_RE`) لازم الاسم يحتوي `cash on delivery`/`cod`/`manual`، و`createRefund` لسه `manual`.
 - مفيش حقل رسمي لتخصيص الـ Message، ومفيش mutation لتعليقات الـ timeline (الـ MCP: `OrderTransactionInput` بلا `message` · `orderCreateManualPayment` بيحتاج Plus للمبلغ).
+
+## 🔓 Worker v3.38.0 — المسجّل مسبقًا بيظهر في قوايم المندوب مع دورة S2 شغّالة (31-12-2026 · #72147)
+
+- **العطل:** #72147 (مسجّل مسبقًا · S1 = Delivered · S2 = Ready) كان مقفول في «تسليمات اليوم» ومختفي من البحث المباشر و«جاهز للتحصيل»، ويتضاف يدويًا عادي (`preview` بيرجّع `s2: null` للمسجّل مسبقًا).
+- ✅ `shapeCourierOrder`: المسجّل مسبقًا **وS1 = Delivered** مستثنى من شرط S2. متبقي S2 فاضل على شوبيفاي (`classifyPreReg`).
+- ✅ `getReadyForCollection`: S1 = `Delivered` بس (Returned كان بيظهر «جاهز» والتحصيل بيرفضه ويقفل الجلسة).
+- ⛔ صفر تغيير في `preview`/`pay`/`refund`. الصفحة (الهب `v2.43.0`) فيها نفس الاستثناء في `importCalcStatusError`. `codPayment.min` ما اترفعش.
+- فحص: `ready-collect-check.mjs`. ⚠️ ما اتجرّبش على Worker منشور.
 
 ## ✏️ Worker v3.37.1 — رسالة منع التسجيل المسبق مابقتش بتنصح بإعادة «التسليم الجزئي» (30-12-2026 · #68362)
 
@@ -791,5 +799,7 @@ git show 505f84b:3.0.html
 آخر تحديث: 27-12-2026 — **Worker v3.36.0: Shopify Admin API 2026-01 → 2026-10 + `@idempotent(key:)` على `refundCreate` بمفتاح ثابت لكل منادي** — الشرح في قسم v3.36.0.
 
 آخر تحديث: 28-12-2026 — **Worker v3.37.0: worker-builder v4.6.1 — حارس السر · retry على OAuth · `queryCost` وسطور الـ Custom App/API version في `diag` · ترتيب `get_logs` server-side + حراسة `parseInt` · التشيك v3.2 — صفر تغيير في مسارات التحصيل/الاسترداد** — الشرح في قسم v3.37.0.
+
+آخر تحديث: 31-12-2026 — **Worker v3.38.0: المسجّل مسبقًا بيظهر في قوايم المندوب مع S2 شغّالة · «جاهز للتحصيل» S1 = Delivered بس** — الشرح في قسم v3.38.0.
 
 آخر تحديث: 30-12-2026 — **Worker v3.37.1: رسالة منع التسجيل المسبق (#68362) — نص بس، صفر تغيير في المنطق** — الشرح في قسم v3.37.1.

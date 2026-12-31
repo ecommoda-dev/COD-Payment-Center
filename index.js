@@ -1,6 +1,12 @@
 /**
- * cod-payment-center-worker  (v3.37.1)
- * skills: worker-builder v4.6.1 (28-12-2026) · constants v6.5.0(§1 API Version فقط — باقي البنود ماتراجعتش) · graphql-helper v3.4.0(§1B-ب/ج API Version فقط — باقي البنود ماتراجعتش) · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 27-12-2026
+ * cod-payment-center-worker  (v3.38.0)
+ * skills: worker-builder v4.6.1 (28-12-2026) · constants v6.5.0(§1 API Version فقط — باقي البنود ماتراجعتش) · graphql-helper v3.4.0(§1B-ب/ج API Version فقط — باقي البنود ماتراجعتش) · order-lifecycle v1.9.0 · bosta-api-helper v6.6.0(+ملاحظات 10-11) — 31-12-2026
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * v3.38.0 — قوايم المندوب: المسجّل مسبقًا بيظهر مع دورة S2 شغّالة (31-12-2026 · #72147):
+ *   ✅ `shapeCourierOrder` (getCourierOrders · getReadyForCollection): المسجّل مسبقًا وS1 = Delivered مابيتشالش بسبب S2.
+ *   ✅ getReadyForCollection: S1 = Delivered بس (كان بيعرض Returned كـ«جاهز» والتحصيل بيرفضه).
+ *   ⛔ صفر تغيير في أي مسار تحصيل/استرداد (preview · pay · refund).
  *
  * ─────────────────────────────────────────────────────────────────────────
  * v3.37.1 — نص رسالة منع التسجيل المسبق (30-12-2026 · #68362) — ⛔ صفر تغيير في المنطق:
@@ -528,7 +534,7 @@ const TOOL_NAME = 'cod_payment';
 
 // مطلوب لـ ?action=get_config — الواجهة بتقارنه بنسختها وبتحذّر لو مختلفين
 // (بيكشف Promote ناقص أو Worker شبح). worker-builder Step 5A ⑨.
-const WORKER_VERSION = 'v3.37.1';
+const WORKER_VERSION = 'v3.38.0';
 
 // ecommoda-constants §1 · مصدر واحد لـ shopifyGQL ولـ diag (worker-builder ⑨).
 // ⚠️ REST `createTransaction` لسه مكتوب فيه 2026-10 حرفيًا (مسار دفع — ما اتلمسش في v3.37.0)؛ أي ترقية إصدار تعدّل الاتنين.
@@ -2194,6 +2200,8 @@ const READY_REFUND_RETURN_Q = ['RETURNED', 'IN_PROGRESS', 'RETURN_REQUESTED', 'I
 
 // 🆕 v3.31.0 — شكل صف أوردر المندوب (نفس شكل getCourierOrders القديم بالحرف) — مصدر واحد.
 // بيرجّع null لو الأوردر مش قابل للتحصيل (S2 مش Returned، أو مش قابل للدفع ومش مسجّل مسبقًا ومش استرداد).
+// 🆕 v3.38.0 — المسجّل مسبقًا وS1 = Delivered مستثنى من شرط S2: الصف تحصيل S1 بس (نفس `preview`)، ودورة S2 الشغّالة
+//    متبقيها فاضل على شوبيفاي (`classifyPreReg` → `s2Due`). قبلها كان بيختفي من البحث المباشر و«جاهز للتحصيل» (#72147).
 function shapeCourierOrder(node, pendingMap, label, fallbackCourier) {
   const nId         = node.id.replace('gid://shopify/Order/', '');
   const outstanding = courierBalance(node, label);
@@ -2223,7 +2231,7 @@ function shapeCourierOrder(node, pendingMap, label, fallbackCourier) {
   }
 
   if (!node.canMarkAsPaid && !preRegistered && !(outstanding < 0)) return null;
-  if (s2 && s2 !== 'Returned') return null;
+  if (s2 && s2 !== 'Returned' && !(preRegistered && s1 === 'Delivered')) return null;
 
   return {
     id: nId, orderId: nId, orderName: node.name,
@@ -3550,7 +3558,7 @@ export default {
           if (!c || !allowed.has(c)) return;                                   // بلا مندوب / Bosta / اسم مش معروف
           if (Date.parse(node.createdAt) < Date.parse(COLLECT_MIN_CREATED)) return;
           const s1 = node.s1Meta?.value;
-          if (s1 !== 'Delivered' && s1 !== 'Returned') return;
+          if (s1 !== 'Delivered') return;                                      // 🆕 v3.38.0 — S1 = Returned مش «جاهز»: التحصيل بيرفضه وبيقفل الجلسة
           const row = shapeCourierOrder(node, pendingMap, 'getReadyForCollection', c);
           if (row) { seen.add(node.id); orders.push(row); }
         };

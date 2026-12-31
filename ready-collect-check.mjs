@@ -15,7 +15,7 @@ const node = (n, { courier = 'Kareem', s1 = 'Delivered', s2 = null, bal = 1000, 
 });
 const LIST = [
   node(1), node(2, { courier: 'Saif' }), node(3, { courier: 'Bosta' }), node(4, { courier: null }), node(5, { s1: 'Shipped' }),
-  node(6, { s2: 'Delivered' }), node(7, { s2: 'Returned' }), node(8, { can: false }), node(9, { created: '2026-09-30T20:00:00Z' }), node(1),   // 1 مكرر
+  node(6, { s2: 'Delivered' }), node(7, { s2: 'Returned' }), node(8, { can: false }), node(9, { created: '2026-09-30T20:00:00Z' }), node(10, { s1: 'Returned' }), node(1),   // 1 مكرر
 ];
 const PRE = node(50, { courier: 'Aly Yousry', can: false, bal: 0 });                  // مسجّل مسبقًا: مدفوع على شوبيفاي
 const PRE_OLD = node(51, { courier: 'Saif', can: false, bal: 0, created: '2026-08-01T00:00:00Z' });
@@ -34,6 +34,9 @@ const REFUND_LIST = [
 ];
 let refundFails = false;
 const calls = [];
+// 🆕 v3.38.0 — مسجّل مسبقًا ودورة S2 شغّالة (#72147) · ومسجّل مسبقًا S1 = Returned
+const PRE_S2 = node(52, { courier: 'Kareem', can: false, bal: 500, s2: 'Ready' });
+const PRE_RET = node(53, { courier: 'Kareem', can: false, bal: 0, s1: 'Returned', s2: 'Ready' });
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
   if (u.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 't' }), { status: 200 });
@@ -45,12 +48,13 @@ globalThis.fetch = async (url, init = {}) => {
       return new Response(JSON.stringify({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, edges: REFUND_LIST.map(n => ({ node: n })) } } }), { status: 200 });
     }
     if (query.includes('readyForCollection') || query.includes('getOrders(')) return new Response(JSON.stringify({ data: { orders: { pageInfo: { hasNextPage: false, endCursor: null }, edges: LIST.map(n => ({ node: n })) } } }), { status: 200 });
-    if (query.includes('nodes(ids')) return new Response(JSON.stringify({ data: { nodes: [PRE, PRE_OLD, null] } }), { status: 200 });
+    if (query.includes('nodes(ids')) return new Response(JSON.stringify({ data: { nodes: [PRE, PRE_OLD, PRE_S2, PRE_RET, null] } }), { status: 200 });
   }
   return new Response('{}', { status: 404 });
 };
 const DB = { prepare: () => ({ bind() { return this; }, async run() { return {}; }, async first() { return null; }, async all() { return { results: [] }; } }) };
-const KV = { store: { 'preReg:50': JSON.stringify({ amount: '300', subtotal: '225', shippingAmount: '75', lineItems: [] }), 'preReg:51': JSON.stringify({ amount: '300', subtotal: '225', shippingAmount: '75' }) },
+const KV = { store: { 'preReg:50': JSON.stringify({ amount: '300', subtotal: '225', shippingAmount: '75', lineItems: [] }), 'preReg:51': JSON.stringify({ amount: '300', subtotal: '225', shippingAmount: '75' }),
+  'preReg:52': JSON.stringify({ amount: '5675', subtotal: '5600', shippingAmount: '75' }), 'preReg:53': JSON.stringify({ amount: '300', subtotal: '225', shippingAmount: '75' }) },
   async get(k) { return this.store[k] ?? null; }, async delete() {}, async list() { return { keys: Object.keys(this.store).map(name => ({ name })), list_complete: true }; } };
 const env = { DB, PRE_REG_KV: KV, WORKER_SECRET: 's', SHOP_DOMAIN: 'x.myshopify.com', CLIENT_ID: 'a', CLIENT_SECRET: 'b' };
 const call = async body => (await w.fetch(new Request('https://x/', { method: 'POST', headers: { Authorization: 'Bearer s', 'Content-Type': 'application/json', Origin: 'https://ecommoda-dev.github.io' }, body: JSON.stringify(body) }), env)).json();
@@ -60,17 +64,21 @@ await call({ action: 'getCourierOrders', courier: 'Kareem' });
 const q1 = calls.find(c => c.variables?.query)?.variables.query;
 eq('الاستعلام بيبدأ من 2026-09-30T21:00:00Z (01-10 القاهرة)', /created_at:>='2026-09-30T21:00:00Z'/.test(q1), true);
 eq('مفيش 2026-04-01', /2026-04-01/.test(q1), false);
+LIST.push(PRE_S2);
+const direct = (await call({ action: 'getCourierOrders', courier: 'Kareem' })).orders;
+eq('البحث المباشر: المسجّل مسبقًا مع S2 = Ready بيظهر بمبلغ التسجيل', direct.filter(o => o.orderName === '#52').map(o => [o.amount, o.preRegistered, o.s2]), [['5675.00', true, 'Ready']]);
+LIST.pop();
 
 console.log('══ ② getReadyForCollection ══');
 calls.length = 0;
 const d = await call({ action: 'getReadyForCollection' });
 eq('success', d.success, true);
 const names = d.orders.map(o => o.orderName);
-eq('الأوردرات (مرتّبة بالمندوب)', names, ['#50', '#70', '#1', '#7', '#71', '#2']);
-eq('Bosta · بلا مندوب · S1 غير مسموح · S2 Delivered · مش قابل للدفع · أقدم من الأرضية · المكرر — كلهم مستبعدين', names.some(n => ['#3', '#4', '#5', '#6', '#8', '#9', '#51', '#72', '#73', '#74', '#75', '#76'].includes(n)), false);
+eq('الأوردرات (مرتّبة بالمندوب)', names, ['#50', '#70', '#1', '#7', '#52', '#71', '#2']);
+eq('Bosta · بلا مندوب · S1 غير مسموح · S2 Delivered · مش قابل للدفع · أقدم من الأرضية · المكرر — كلهم مستبعدين', names.some(n => ['#3', '#4', '#5', '#6', '#8', '#9', '#10', '#51', '#53', '#72', '#73', '#74', '#75', '#76'].includes(n)), false);
 eq('المسجّل مسبقًا بالمبلغ المسجّل', d.orders.find(o => o.orderName === '#50').amount, '300.00');
 eq('مسجّل مسبقًا = preRegistered', d.orders.find(o => o.orderName === '#50').preRegistered, true);
-eq('byCourier', d.byCourier, { 'Aly Yousry': { count: 1, total: 300 }, 'Ashraf mahmoud': { count: 1, total: -1750 }, Kareem: { count: 2, total: 2000 }, Magdy: { count: 1, total: -2600 }, Saif: { count: 1, total: 1000 } });
+eq('byCourier', d.byCourier, { 'Aly Yousry': { count: 1, total: 300 }, 'Ashraf mahmoud': { count: 1, total: -1750 }, Kareem: { count: 3, total: 7675 }, Magdy: { count: 1, total: -2600 }, Saif: { count: 1, total: 1000 } });
 eq('الاستعلام من غير Bosta', /Bosta/.test(calls.find(c => c.variables?.query).variables.query), false);
 eq('الاستعلام فيه فلتر الحالة المالية والأرضية', /financial_status:pending/.test(calls.find(c => c.variables?.query).variables.query) && /2026-09-30T21:00:00Z/.test(calls.find(c => c.variables?.query).variables.query), true);
 eq('الشكل: الحقول اللي الصفحة بتقراها', Object.keys(d.orders[0]).sort(), ['amount','courier','createdAt','customerName','id','lineItems','orderId','orderName','preRegistered','s1','s2','shippingAmount','subtotal']);
